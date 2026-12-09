@@ -1,0 +1,20 @@
+apiVersion: llm-d.ai/v1alpha1
+kind: PayloadProcessorConfig
+plugins:
+- type: maas-headers-guard
+  name: maas-headers-guard
+- type: stream-usage-enforcer
+- type: model-provider-resolver
+- type: api-translation
+- type: apikey-injection
+profiles:
+- name: default
+  plugins:
+    request:
+    - pluginRef: maas-headers-guard
+    - pluginRef: stream-usage-enforcer
+    - pluginRef: model-provider-resolver
+    - pluginRef: api-translation
+    - pluginRef: apikey-injection
+    response:
+    - pluginRef: api-translation

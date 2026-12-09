@@ -13,10 +13,8 @@ import (
 	"github.com/praxis-proxy/dockyard/funcs"
 )
 
-// TestPlatformSmoke is the bridge's first Feature: it proves run.sh provisioning
-// stood up the platform far enough that the Go suite can reach the cluster and the
-// istio control plane is serving. Stage 2 replaces this with the ported routing /
-// extproc qualification (e2e.sh + e2e-extproc.sh).
+// TestPlatformSmoke provides a small selector for checking cluster access and
+// Istio control-plane readiness after native provisioning.
 func TestPlatformSmoke(t *testing.T) {
 	f := features.New("kind-env platform is provisioned and istiod is Available").
 		Assess("istiod Deployment becomes Available", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {

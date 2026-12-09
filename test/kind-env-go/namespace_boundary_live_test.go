@@ -87,10 +87,11 @@ func listReferenceGrants(ctx context.Context, t *testing.T, c *envconf.Config, n
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(schema.GroupVersionKind{Group: "gateway.networking.k8s.io", Version: "v1beta1", Kind: "ReferenceGrantList"})
 	items := []any{}
-	if err := c.Client().Resources().WithNamespace(namespace).List(ctx, list); err == nil {
-		for i := range list.Items {
-			items = append(items, list.Items[i].Object)
-		}
+	if err := c.Client().Resources().WithNamespace(namespace).List(ctx, list); err != nil {
+		t.Fatalf("list ReferenceGrants: %v", err)
+	}
+	for i := range list.Items {
+		items = append(items, list.Items[i].Object)
 	}
 	return map[string]any{"items": items}
 }

@@ -703,7 +703,7 @@ go vet ./...
 make lint
 
 ./test/external-model/test-static.sh
-./test/kind-env/test-provider-credentials.sh
+make test-kind-env-contracts
 ./test/openshift-env/test-request-wrapper.sh
 ./test/openshift-env/test-render-manifests.sh
 ./test/openshift-env/test-provision-handoff-order.sh

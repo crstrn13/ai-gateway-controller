@@ -4,9 +4,6 @@ package kindenv
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -14,6 +11,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 
@@ -21,19 +19,9 @@ import (
 	"github.com/praxis-proxy/dockyard/gateway"
 )
 
-// Stage 2: the core ExtProc routing qualification ported from e2e-extproc.sh. This
-// is the first slice — the gateway-side HTTP status assertions (unauthenticated,
-// authorized provider request, unknown model). The deeper assertions (backend
-// attribution via katan receipts, overlay-digest convergence, caller-selection
-// spoof resistance, envoy-admin cluster health) are follow-on increments.
-//
-// Access mirrors run.sh: no metallb, so reach the gateway and maas-api via
-// port-forward; mint a MaaS API key over the maas-api HTTPS port-forward using the
-// run-owned CA, then drive the gateway with it.
-//
-// NOTE (verify against the live platform): the gateway Service name/port, the
-// request model/path, and the subscription name are taken from e2e-extproc.sh and
-// have not yet been run end-to-end here.
+// Core routing qualification checks authentication, provider attribution, caller
+// selection spoof resistance and unknown models. Dockyard port-forwards the API
+// and gateway; key minting verifies the API's certificate against the run-owned CA.
 const (
 	tenantNamespace = "models-as-a-service"
 	// gatewayService is the istio-provisioned Service for the Gateway (<name>-istio),
@@ -60,7 +48,7 @@ func TestExtProcRouting(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read run-owned CA: %v", err)
 			}
-			key, err := mintMaaSKey(ctx, apiFwd.Addr(), caPEM)
+			key, err := mintMaaSKey(ctx, t, c, apiFwd.Addr(), caPEM)
 			if err != nil {
 				t.Fatalf("mint MaaS key: %v", err)
 			}
@@ -151,44 +139,51 @@ func runOwnedCA(ctx context.Context, c *envconf.Config) ([]byte, error) {
 
 // mintMaaSKey creates an ephemeral MaaS API key over the maas-api HTTPS port-forward,
 // verifying the server cert against the run-owned CA (SNI pinned to the Service DNS).
-func mintMaaSKey(ctx context.Context, apiAddr string, caPEM []byte) (string, error) {
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
-		return "", fmt.Errorf("invalid CA PEM")
+func mintMaaSKey(ctx context.Context, t *testing.T, c *envconf.Config, apiAddr string, caPEM []byte) (string, error) {
+	if err := funcs.Retry(ctx, 3*time.Minute, time.Second, "subscription ready for key minting", func(ctx context.Context) error {
+		sub := &unstructured.Unstructured{}
+		sub.SetGroupVersionKind(maasSubscriptionGVK)
+		if err := c.Client().Resources().Get(ctx, keySubscription, tenantNamespace, sub); err != nil {
+			return err
+		}
+		phase, _, _ := unstructured.NestedString(sub.Object, "status", "phase")
+		conditions, _, _ := unstructured.NestedSlice(sub.Object, "status", "conditions")
+		for _, raw := range conditions {
+			condition, _ := raw.(map[string]any)
+			if phase == "Active" && condition["type"] == "Ready" && condition["status"] == "True" && condition["observedGeneration"] == sub.GetGeneration() {
+				return nil
+			}
+		}
+		return fmt.Errorf("subscription has not reached current-generation Active/Ready")
+	}); err != nil {
+		return "", err
 	}
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: maasAPIServerName},
-		},
-	}
-	body := fmt.Sprintf(`{"name":"kind-e2e-go","ephemeral":true,"subscription":%q}`, keySubscription)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+apiAddr+"/v1/api-keys", strings.NewReader(body))
+	client, err := maasAPIClient(caPEM)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("X-MaaS-Username", "kind-user")
-	req.Header.Set("X-MaaS-Group", `["system:authenticated"]`)
-
-	resp, err := client.Do(req)
+	id, key, err := createMaaSKey(ctx, client, apiAddr)
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusCreated {
-		return "", fmt.Errorf("create key: status %d", resp.StatusCode)
+	if id == "" || key == "" {
+		return "", fmt.Errorf("key response lacks id or value")
 	}
-	var out struct {
-		Key string `json:"key"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", err
-	}
-	if out.Key == "" {
-		return "", fmt.Errorf("key response had no key field")
-	}
-	return out.Key, nil
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		fwd, err := funcs.PortForwardService(cleanup, c, apiNamespace, maasAPIService, maasAPIHTTPSPort)
+		if err != nil {
+			t.Errorf("key revocation port-forward: %v", err)
+			return
+		}
+		defer fwd.Close()
+		status, err := revokeMaaSKey(cleanup, client, fwd.Addr(), id)
+		if err != nil || (status != 200 && status != 204 && status != 404) {
+			t.Errorf("key revocation failed: status=%d error=%v", status, err)
+		}
+	})
+	return key, nil
 }
 
 func truncate(s string, n int) string {

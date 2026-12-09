@@ -18,22 +18,23 @@ if rg -n 'stringData:|data:.*api-key|Bearer [A-Za-z0-9._-]{12,}|sk-[A-Za-z0-9]' 
   echo 'shared resources contain credential-shaped data' >&2
   exit 1
 fi
-rg -q -- '--validate-keys' "$ROOT/test/kind-env/manifests/00-backends.yaml"
-rg -q -- '--api-keys' "$ROOT/test/kind-env/manifests/00-backends.yaml"
+rg -q -- '--validate-keys' "$ROOT/test/kind-env-go/manifests/00-backends.yaml"
+rg -q -- '--api-keys' "$ROOT/test/kind-env-go/manifests/00-backends.yaml"
 rg -q -- '--validate-keys' "$ROOT/test/openshift-env/manifests/30-provider-fixtures.yaml.tmpl"
 rg -q -- '--api-keys' "$ROOT/test/openshift-env/manifests/30-provider-fixtures.yaml.tmpl"
-rg -q -- '--praxis-plaintext-cluster=provider-provider-a' "$ROOT/test/kind-env/run.sh"
+rg -q -- '--tls-cert' "$ROOT/test/kind-env-go/manifests/00-backends.yaml"
 rg -q -- '--tls-cert' "$ROOT/test/openshift-env/manifests/30-provider-fixtures.yaml.tmpl"
 rg -q 'port: 443' "$ROOT/test/openshift-env/manifests/30-provider-fixtures.yaml.tmpl"
 
 if rg -n '^kind:\s*Tenant\b|selection_group|equal[-_ ]weight|random selection|100-request distribution' \
-  "$ROOT/test/external-model"/*.yaml.tmpl "$ROOT/test/kind-env/manifests" "$ROOT/test/openshift-env/manifests"; then
+  "$ROOT/test/external-model"/*.yaml.tmpl "$ROOT/test/kind-env-go/manifests" "$ROOT/test/openshift-env/manifests"; then
   echo 'unsupported Tenant or equal-weight/random-selection content found in base harness' >&2
   exit 1
 fi
-if rg -n -i 'default[-_ ]tenant|defaulttenant' "$ROOT/test/openshift-env"; then
-  echo 'stale default-tenant terminology remains in the OpenShift harness' >&2
-  exit 1
-fi
+# Current MaaS owns a MaasTenantConfig named default-tenant. Provisioning and
+# cleanup must agree on that resource; banning its name rejects valid fixtures.
+for script in provision.sh destroy.sh; do
+  rg -q '^MTC_NAME=default-tenant$' "$ROOT/test/openshift-env/$script"
+done
 
 echo 'external-model shared-resource checks: PASS'

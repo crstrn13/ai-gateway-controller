@@ -60,8 +60,21 @@ TEST_FLAGS ?= -race -coverprofile=coverage.out
 test: test-unit test-envtest ##	run unit and control-plane tests
 
 .PHONY: test-kind-env-contracts
-test-kind-env-contracts: ## check Kind image references and controller identity filtering
-	bash test/kind-env/test_run_contracts.sh
+test-kind-env-contracts: ## run cluster-free Dockyard qualification contracts
+	go test -race ./test/kind-env-go/...
+
+KIND_ENV_FLAGS ?=
+KIND_ENV_RUN ?= .
+KIND_ENV_TIMEOUT ?= 180m
+.PHONY: test-kind-env
+test-kind-env: ## provision with Dockyard and run Kind qualification (requires source checkout env vars)
+	go test -tags=e2e -v -count=1 -timeout=$(KIND_ENV_TIMEOUT) ./test/kind-env-go -run '$(KIND_ENV_RUN)' -args $(KIND_ENV_FLAGS)
+
+KIND_ENV_WORKERS ?= 3
+KIND_ENV_PARALLEL_FLAGS ?=
+.PHONY: test-kind-env-parallel
+test-kind-env-parallel: ## run the full Kind suite across independent clusters
+	go run github.com/praxis-proxy/dockyard/cmd/dockyard-test -config=test/kind-env-go/dockyard.json -workers=$(KIND_ENV_WORKERS) -timeout=$(KIND_ENV_TIMEOUT) $(KIND_ENV_PARALLEL_FLAGS)
 
 .PHONY: test-unit
 test-unit: tidy ##	run unit tests with coverage

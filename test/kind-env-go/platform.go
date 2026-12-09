@@ -1,23 +1,21 @@
 //go:build e2e
 
-// Package kindenv is the Go/dockyard rewrite of the test/kind-env qualification
-// harness (see MIGRATION-PLAN.md). This is Stage 1a — the "strangler bridge": the
-// MaaSPlatform vessel provisions by delegating to the existing run.sh, so the Go
-// suite runs end to end today; each provisioning phase is then replaced with native
-// dockyard installers incrementally, and the Features (Stage 2+) replace the
-// shell/Python qualification suites.
+// Package kindenv qualifies the MaaS platform with native Dockyard provisioning.
 package kindenv
 
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,12 +24,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
+	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 	"sigs.k8s.io/e2e-framework/klient/wait"
 	"sigs.k8s.io/e2e-framework/pkg/env"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 
 	aigatewayv1alpha1 "github.com/opendatahub-io/ai-gateway-controller/api/aigateway/v1alpha1"
 	inferencev1alpha1 "github.com/opendatahub-io/ai-gateway-controller/api/inference/v1alpha1"
+	"github.com/opendatahub-io/ai-gateway-controller/test/kind-env-go/contract"
 	"github.com/praxis-proxy/dockyard/config"
 	"github.com/praxis-proxy/dockyard/funcs"
 )
@@ -57,9 +57,8 @@ const (
 	istioVer          = "1.27.3"
 )
 
-// platformImages is the set of images run.sh loads into the kind node. Building
-// them (notably ext-proc's Cargo/Containerfile vendoring) stays product-specific
-// and out of scope for L1; the native provisioner loads a provided/built set.
+// platformImages names the product and fixture images built or pulled by the
+// native provisioner, then loaded into the Kind node.
 type platformImages struct {
 	aiController     string
 	katan            string
@@ -70,9 +69,13 @@ type platformImages struct {
 }
 
 func platformImagesFromEnv() platformImages {
+	katan := cmp.Or(os.Getenv("KATAN_KIND_IMAGE"), "llm-katan:external-model-two-plane")
+	if os.Getenv("BUILD_KATAN") == "true" {
+		katan = cmp.Or(os.Getenv("KATAN_KIND_IMAGE"), os.Getenv("KATAN_IMAGE"), "llm-katan:e2e")
+	}
 	return platformImages{
 		aiController:     cmp.Or(os.Getenv("AI_CONTROLLER_IMAGE"), "ai-gateway-controller:external-model-two-plane"),
-		katan:            cmp.Or(os.Getenv("KATAN_KIND_IMAGE"), "llm-katan:external-model-two-plane"),
+		katan:            katan,
 		providerRecorder: cmp.Or(os.Getenv("PROVIDER_RECORDER_IMAGE"), "provider-recorder:external-model-two-plane"),
 		extproc:          cmp.Or(os.Getenv("EXTPROC_IMAGE"), "praxis-extproc:dev"),
 		maasAPI:          cmp.Or(os.Getenv("MAAS_API_IMAGE"), "maas-api:external-model-two-plane"),
@@ -80,24 +83,15 @@ func platformImagesFromEnv() platformImages {
 	}
 }
 
-// MaaSPlatform provisions the kind-env MaaS platform for the suite. TestMain calls
-// its InstallDeps/AddTypesToScheme/Teardown directly (no framework seam). In the
-// strangler-bridge stage it owns no in-process control plane: run.sh builds and
-// deploys the controller image and the whole MaaS platform. InstallDeps delegates
-// to run.sh --provision; Teardown runs run.sh --destroy. As phases are ported, the
-// run.sh delegation shrinks and InstallDeps composes dockyard installers instead.
+// MaaSPlatform owns source builds, fixture installation and the run registry.
 type MaaSPlatform struct {
-	// runScript is the absolute path to test/kind-env/run.sh.
-	runScript string
-	// cluster is the kind cluster name (run.sh's LOCAL_ENV_CLUSTER).
+	suiteDir string
+	registry *funcs.LocalRegistry
+	// cluster is the Kind cluster owned by Dockyard.
 	cluster string
-	// evidenceRoot is run.sh's LOCAL_ENV_EVIDENCE_ROOT (optional).
-	evidenceRoot string
-	// native selects the in-progress native provisioner over the run.sh bridge.
-	native bool
 	// images is the set loaded into the kind node by native provisioning.
 	images platformImages
-	// manifestsDir is test/kind-env/manifests (reused by the native provisioner).
+	// manifestsDir contains this suite's independent fixture assets.
 	manifestsDir string
 	// maasControllerRepo / kserveRepo are the source checkouts run.sh applies
 	// manifests/CRDs from (MAAS_CONTROLLER_REPO / KSERVE_REPO).
@@ -108,68 +102,47 @@ type MaaSPlatform struct {
 	// aigcRoot is this repo's root (for config/crd and config/self kustomize bases).
 	aigcRoot string
 	// maasAPIRuntimeImage is the image the MaaS controller reconciles its API
-	// Deployment to (imagePullPolicy: Always → run-owned registry ref). Defaults to
-	// the loaded maas-api image until the local-registry phase (PG4b) lands.
+	// Deployment to, using Always pulls from the run-owned registry.
 	maasAPIRuntimeImage string
 	// ca is the run-owned CA, retained after provisionCerts to sign the katan
 	// provider serving certs and publish the provider-trust ConfigMap in PG5b.
 	ca *funcs.CA
 }
 
-// NewMaaSPlatform builds the vessel. The source-repo and image environment
-// variables run.sh needs (PRAXIS_EXTPROC_REPO, MAAS_CONTROLLER_REPO, KSERVE_REPO,
-// KUADRANT_OPERATOR_REPO, EXTPROC_IMAGE, …) are inherited from the process
-// environment, exactly as run.sh expects them today.
-func NewMaaSPlatform(runScript, cluster, evidenceRoot string, native bool) *MaaSPlatform {
+// NewMaaSPlatform resolves source checkout paths and image names from the environment.
+func NewMaaSPlatform(suiteDir, cluster string) *MaaSPlatform {
 	images := platformImagesFromEnv()
 	return &MaaSPlatform{
-		runScript:           runScript,
+		suiteDir:            suiteDir,
 		cluster:             cluster,
-		evidenceRoot:        evidenceRoot,
-		native:              native,
 		images:              images,
-		manifestsDir:        filepath.Join(filepath.Dir(runScript), "manifests"),
+		manifestsDir:        filepath.Join(suiteDir, "manifests"),
 		maasControllerRepo:  os.Getenv("MAAS_CONTROLLER_REPO"),
 		kserveRepo:          os.Getenv("KSERVE_REPO"),
 		extprocRepo:         os.Getenv("PRAXIS_EXTPROC_REPO"),
-		aigcRoot:            filepath.Clean(filepath.Join(filepath.Dir(runScript), "..", "..")),
+		aigcRoot:            filepath.Clean(filepath.Join(suiteDir, "..", "..")),
 		maasAPIRuntimeImage: cmp.Or(os.Getenv("MAAS_API_RUNTIME_IMAGE"), images.maasAPI),
 	}
 }
 
-// InstallDeps provisions the platform. Default (bridge): delegate the whole
-// provisioning to run.sh --provision. Native (-native-provision): compose dockyard
-// installers phase-group by phase-group; incomplete until parity, so it stays
-// opt-in. Both run with -create-cluster=false (run.sh / native own cluster create).
+// InstallDeps composes the native Dockyard installers.
 func (p *MaaSPlatform) InstallDeps(e *config.Environment) []env.Func {
-	if p.native {
-		return p.provisionNative(e)
-	}
-	return []env.Func{
-		func(ctx context.Context, _ *envconf.Config) (context.Context, error) {
-			return ctx, p.run(ctx, "--provision")
-		},
-	}
+	return p.provisionNative(e)
 }
 
-// provisionNative is the in-progress native (Go/dockyard) provisioner that will
-// replace run.sh. Implemented phase-group by phase-group; the remaining groups are
-// marked TODO and must land before -native-provision is a working default.
-//
-// Phase-group 1 (done): load the platform image set into the kind node, then the
-// cluster infra (Gateway API, cert-manager, istio, kuadrant). istio is installed
-// before kuadrant so kuadrant's operator restart (inside InstallKuadrant)
-// rediscovers the Gateway API provider — matching run.sh's ordering.
+// provisionNative installs Gateway API and cert-manager before Istio and Kuadrant,
+// then the MaaS platform, source-built controllers and tenant fixtures.
 func (p *MaaSPlatform) provisionNative(e *config.Environment) []env.Func {
 	cluster := p.cluster
-	isKind := e.ShouldCreateCluster() // native cluster-create is a later phase-group
+	isKind := e.IsKindCluster()
 
 	deps := funcs.NewDeps().
 		// phase-group 0: build images host-side, in parallel. The slow Rust ext-proc
 		// build overlaps the Go builds — the big cold-provision win (run.sh:471-575).
 		WithParallel(
 			funcs.BuildImageFrom(p.aigcRoot, filepath.Join(p.aigcRoot, "Dockerfile"), p.images.aiController),
-			funcs.BuildImageFrom(p.extprocRepo, filepath.Join(p.extprocRepo, "Containerfile"), p.images.extproc),
+			p.buildExtProc,
+			p.prepareKatan,
 			funcs.BuildImageFrom(filepath.Join(p.maasControllerRepo, "maas-api"), filepath.Join(p.maasControllerRepo, "maas-api", "Dockerfile"), p.images.maasAPI),
 			funcs.BuildImageFrom(p.maasControllerRepo, filepath.Join(p.maasControllerRepo, "maas-controller", "Dockerfile"), p.images.maasController),
 			p.buildRecorder,
@@ -178,15 +151,11 @@ func (p *MaaSPlatform) provisionNative(e *config.Environment) []env.Func {
 		// into the node (independent → parallel; the cluster already exists).
 		WithParallel(
 			funcs.LoadImage(cluster, p.images.aiController, isKind),
-			funcs.LoadImage(cluster, p.images.extproc, isKind),
+			p.loadExtProc,
 			funcs.LoadImage(cluster, p.images.maasAPI, isKind),
 			funcs.LoadImage(cluster, p.images.maasController, isKind),
 			funcs.LoadImage(cluster, p.images.providerRecorder, isKind),
-			funcs.EnvFuncs( // pull→tag→load must stay ordered
-				funcs.PullImage(katanPullImage),
-				funcs.TagImage(katanPullImage, p.images.katan),
-				funcs.LoadImage(cluster, p.images.katan, isKind),
-			),
+			funcs.LoadImage(cluster, p.images.katan, isKind),
 		).
 		// phase-group 1b: cluster infra. Gateway API + cert-manager are independent
 		// (parallel); istio needs the Gateway API CRDs first, and kuadrant is installed
@@ -197,6 +166,12 @@ func (p *MaaSPlatform) provisionNative(e *config.Environment) []env.Func {
 		).
 		WithIstio(funcs.IstioVersion(istioVer), funcs.IstioInferenceExtension(true)).
 		WithKuadrant(funcs.KuadrantVersion(kuadrantVer)).
+		// Cold MaaS authorization under concurrent local traffic can exceed the
+		// upstream 200 ms default. Keep fail-closed behavior with a bounded Kind budget.
+		With(funcs.SetDeploymentEnv("kuadrant-system", "kuadrant-operator-controller-manager", "", map[string]string{"AUTH_SERVICE_TIMEOUT": "5s"})).
+		With(func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
+			return ctx, waitDeploymentRolledOut(ctx, cfg, "kuadrant-system", "kuadrant-operator-controller-manager", 3*time.Minute)
+		}).
 		// phase-group 2: namespaces + labels (run.sh:666-674)
 		WithNamespace(gatewayNamespace, nil).
 		WithNamespace("opendatahub", nil).
@@ -232,9 +207,6 @@ func (p *MaaSPlatform) provisionNative(e *config.Environment) []env.Func {
 		// phase-group 5b: AITenants + Praxis handoff + provider certs + fixtures
 		With(p.provisionTenants)
 
-	// TODO refactor-later: gateway provider-CA volume patch (run.sh:1158+), the
-	//   ExtProc uid-65532 security patch, the IPP bootstrap-operand handoff
-	//   deletion, and the full evidence/provenance recording.
 	return deps.Build()
 }
 
@@ -319,14 +291,35 @@ const authorinoCAVolumePatch = `{"spec":{"volumes":{"defaultMode":420,"items":[{
 
 // applyTranslationSchema applies the MaaS apiTranslation CRD overlay when the
 // selected MaaS controller predates the field (run.sh apply_maas_api_translation_schema).
-// Default path (MAAS_API_TRANSLATION_SCHEMA_REPO unset): skip. The full provenance
-// comparison (git show + normalized-diff vs main) is a later refinement.
 func (p *MaaSPlatform) applyTranslationSchema(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
 	schemaFile := os.Getenv("MAAS_API_TRANSLATION_SCHEMA_FILE")
-	if schemaFile == "" {
-		return ctx, nil // not applied; selected controller already has spec.apiTranslation
+	repo := os.Getenv("MAAS_API_TRANSLATION_SCHEMA_REPO")
+	if schemaFile == "" && repo == "" {
+		return ctx, nil
 	}
-	return funcs.Manifest(schemaFile)(ctx, cfg)
+	if schemaFile != "" && repo != "" {
+		return ctx, fmt.Errorf("choose one translation schema file or repository")
+	}
+	const path = "deployment/base/maas-controller/crd/bases/maas.opendatahub.io_maastenantconfigs.yaml"
+	base, err := commandOutput(ctx, "git", "-C", p.maasControllerRepo, "show", "HEAD:"+path)
+	if err != nil {
+		return ctx, err
+	}
+	var overlay []byte
+	if schemaFile != "" {
+		overlay, err = os.ReadFile(schemaFile)
+	} else {
+		revision := cmp.Or(os.Getenv("MAAS_API_TRANSLATION_SCHEMA_REV"), "bce7ddd52657a2ad4c2444757761806a8290db44")
+		overlay, err = commandOutput(ctx, "git", "-C", repo, "show", revision+":"+path)
+	}
+	if err != nil {
+		return ctx, err
+	}
+	if err := contract.ValidateTranslationSchema(base, overlay); err != nil {
+		return ctx, err
+	}
+	fmt.Printf("translation schema overlay sha256=%x\n", sha256.Sum256(overlay))
+	return funcs.ApplyYAMLBytes(overlay)(ctx, cfg)
 }
 
 // wireAuthorinoCA makes Authorino trust the run-owned MaaS API CA (run.sh:787-824):
@@ -348,9 +341,38 @@ func (p *MaaSPlatform) wireAuthorinoCA(ctx context.Context, cfg *envconf.Config)
 		return ctx, fmt.Errorf("patch Authorino CA volume: %w", err)
 	}
 
-	// The operator re-rolls the Deployment to add the projected CA volume.
-	// NOTE: run.sh gates on the exact mount being present before continuing; here we
-	// wait for Available then set env — tighten to the mount check when runnable.
+	// Wait for the operator's CA mount before changing the workload environment.
+	// An Available condition alone can still describe the previous pod template.
+	if err := funcs.Retry(ctx, 3*time.Minute, time.Second, "Authorino CA projection", func(ctx context.Context) error {
+		var dep appsv1.Deployment
+		if err := r.Get(ctx, "authorino", "kuadrant-system", &dep); err != nil {
+			return err
+		}
+		projected, mounted := false, false
+		for _, volume := range dep.Spec.Template.Spec.Volumes {
+			if volume.Name != "maas-api-serving-ca" || volume.Projected == nil {
+				continue
+			}
+			for _, source := range volume.Projected.Sources {
+				if source.ConfigMap != nil && source.ConfigMap.Name == "authorino-maas-api-ca" {
+					projected = true
+				}
+			}
+		}
+		for _, container := range dep.Spec.Template.Spec.Containers {
+			for _, mount := range container.VolumeMounts {
+				if mount.Name == "maas-api-serving-ca" && mount.MountPath == "/etc/ssl/certs" {
+					mounted = true
+				}
+			}
+		}
+		if !projected || !mounted {
+			return fmt.Errorf("CA projection/mount not yet reconciled")
+		}
+		return nil
+	}); err != nil {
+		return ctx, err
+	}
 	steps := []env.Func{
 		funcs.WaitForDeploymentAvailable("kuadrant-system", "authorino", 3*time.Minute),
 		funcs.SetDeploymentEnv("kuadrant-system", "authorino", "", map[string]string{
@@ -364,7 +386,43 @@ func (p *MaaSPlatform) wireAuthorinoCA(ctx context.Context, cfg *envconf.Config)
 			return ctx, err
 		}
 	}
-	return ctx, nil
+	return ctx, waitDeploymentRolledOut(ctx, cfg, "kuadrant-system", "authorino", 3*time.Minute)
+}
+
+func waitDeploymentRolledOut(ctx context.Context, c *envconf.Config, namespace, name string, timeout time.Duration) error {
+	return funcs.Retry(ctx, timeout, 2*time.Second, "deployment "+namespace+"/"+name+" rolled out", func(ctx context.Context) error {
+		var dep appsv1.Deployment
+		if err := c.Client().Resources().Get(ctx, name, namespace, &dep); err != nil {
+			return err
+		}
+		want := int32(1)
+		if dep.Spec.Replicas != nil {
+			want = *dep.Spec.Replicas
+		}
+		st := dep.Status
+		if st.ObservedGeneration >= dep.Generation &&
+			st.UpdatedReplicas == want && st.ReadyReplicas == want &&
+			st.Replicas == want && st.AvailableReplicas == want {
+			// Terminating replicas can still serve an existing Envoy gRPC
+			// connection. Deployment ready counts exclude those replicas.
+			sel, err := metav1.LabelSelectorAsSelector(dep.Spec.Selector)
+			if err != nil {
+				return err
+			}
+			var pods corev1.PodList
+			if err := c.Client().Resources().WithNamespace(namespace).List(ctx, &pods, resources.WithLabelSelector(sel.String())); err != nil {
+				return err
+			}
+			for _, pod := range pods.Items {
+				if pod.DeletionTimestamp != nil {
+					return fmt.Errorf("old replica %s is still terminating", pod.Name)
+				}
+			}
+			return nil
+		}
+		return fmt.Errorf("gen=%d observed=%d updated=%d ready=%d replicas=%d want=%d",
+			dep.Generation, st.ObservedGeneration, st.UpdatedReplicas, st.ReadyReplicas, st.Replicas, want)
+	})
 }
 
 // maasTenantConfigGVK is the MaaS-owned per-tenant config the handoff annotates.
@@ -490,6 +548,9 @@ func (p *MaaSPlatform) provisionTenants(ctx context.Context, cfg *envconf.Config
 	if ctx, err = p.signExtProcServingCerts(ctx, cfg); err != nil {
 		return ctx, err
 	}
+	if ctx, err = p.patchKindImageIdentity(ctx, cfg); err != nil {
+		return ctx, err
+	}
 
 	// Mount the CA bundles into the istio gateway Deployments so envoy can verify the
 	// ext-proc (service-ca path) and provider serving certs. Done last — after the
@@ -504,6 +565,9 @@ func (p *MaaSPlatform) provisionTenants(ctx context.Context, cfg *envconf.Config
 		}
 	}
 
+	if err := publishKindGatewayAddresses(ctx, cfg); err != nil {
+		return ctx, err
+	}
 	// Readiness gate: wait for the tenant subscriptions to reach Active (their models
 	// healthy) before trials — otherwise a key mint 403s with "model unhealthy".
 	for _, ns := range []string{"models-as-a-service", "ai-tenant-tenant-b"} {
@@ -523,7 +587,6 @@ var fixtureGlobSkip = map[string]bool{
 	"42-transition-fixtures.yaml": true, "provider-proof-external-providers.yaml": true,
 	"provider-selection-proof.yaml": true, "shared-translation-backend.yaml": true,
 	"shared-translation-routes.yaml": true, "api-translation-provider-aware-backend.yaml": true,
-	"45-real-openai-policies.yaml": true, "60-client-kind-patch.yaml": true,
 }
 
 // katanIndexDigest is the pinned public katan index digest in 00-backends.yaml; it is
@@ -563,7 +626,7 @@ func (p *MaaSPlatform) applyFixtureGlob(ctx context.Context, cfg *envconf.Config
 // applyExternalModelProviders renders test/external-model/providers.yaml.tmpl with the
 // run's endpoints (envsubst-equivalent) and applies tenant-A's ExternalProviders.
 func (p *MaaSPlatform) applyExternalModelProviders(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-	tmplPath := filepath.Join(p.aigcRoot, "test", "external-model", "providers.yaml.tmpl")
+	tmplPath := filepath.Join(p.manifestsDir, "providers.yaml.tmpl")
 	data, err := os.ReadFile(tmplPath)
 	if err != nil {
 		return ctx, fmt.Errorf("read external-model providers template: %w", err)
@@ -603,6 +666,9 @@ func aigcControllerArgs(extprocImage string) []string {
 		"--known-cluster=provider-api-translation-openai",
 		"--known-cluster=provider-api-translation-anthropic",
 		"--known-cluster=provider-api-translation-bedrock-mantle",
+		"--known-cluster=provider-dockyard-live-openai",
+		"--known-cluster=provider-dockyard-live-anthropic",
+		"--known-cluster=provider-dockyard-live-bedrock",
 		"--known-cluster=provider-transition-provider",
 		"--image=" + extprocImage,
 	}
@@ -651,14 +717,26 @@ func (p *MaaSPlatform) provisionAIGatewayController(ctx context.Context, cfg *en
 // buildRecorder compiles the provider-recorder binary (its Dockerfile is FROM
 // scratch and copies a prebuilt binary) then builds its image (run.sh:566-570).
 func (p *MaaSPlatform) buildRecorder(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-	dir := filepath.Join(filepath.Dir(p.runScript), "provider-recorder")
+	dir := filepath.Join(p.suiteDir, "provider-recorder")
+	buildDir, err := os.MkdirTemp("", "dockyard-recorder-")
+	if err != nil {
+		return ctx, err
+	}
+	defer os.RemoveAll(buildDir)
+	dockerfile, err := os.ReadFile(filepath.Join(dir, "Dockerfile"))
+	if err != nil {
+		return ctx, err
+	}
+	if err := os.WriteFile(filepath.Join(buildDir, "Dockerfile"), dockerfile, 0600); err != nil {
+		return ctx, err
+	}
 	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o",
-		filepath.Join(dir, "provider-recorder"), filepath.Join(dir, "main.go"))
+		filepath.Join(buildDir, "provider-recorder"), filepath.Join(dir, "main.go"))
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return ctx, fmt.Errorf("build provider-recorder binary: %w\n%s", err, out)
 	}
-	return funcs.BuildImageFrom(dir, filepath.Join(dir, "Dockerfile"), p.images.providerRecorder)(ctx, cfg)
+	return funcs.BuildImageFrom(buildDir, filepath.Join(buildDir, "Dockerfile"), p.images.providerRecorder)(ctx, cfg)
 }
 
 // provisionRegistry stands up the run-owned local registry, wires the cluster's
@@ -668,6 +746,7 @@ func (p *MaaSPlatform) buildRecorder(ctx context.Context, cfg *envconf.Config) (
 // to already exist (native mode: run with -create-cluster=true).
 func (p *MaaSPlatform) provisionRegistry(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
 	reg := funcs.NewLocalRegistry(p.cluster+"-registry", p.cluster+"-registry-net")
+	p.registry = reg
 	if err := reg.Start(ctx); err != nil {
 		return ctx, err
 	}
@@ -838,25 +917,48 @@ func (p *MaaSPlatform) AddTypesToScheme() env.Func {
 	}
 }
 
-// Teardown runs run.sh --destroy (ownership-checked in run.sh). Registered on the
-// suite's Finish by TestMain.
+// Teardown removes this provisioner's registry after its cluster has been deleted.
 func (p *MaaSPlatform) Teardown(ctx context.Context, _ *envconf.Config) (context.Context, error) {
-	return ctx, p.run(ctx, "--destroy")
+	if p.registry == nil {
+		return ctx, nil
+	}
+	for _, args := range [][]string{{"rm", "-f", p.registry.Name}, {"network", "rm", p.registry.Network}} {
+		if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
+			return ctx, fmt.Errorf("registry cleanup: %w: %s", err, out)
+		}
+	}
+	return ctx, nil
 }
 
-// run invokes run.sh with one action arg, inheriting the environment and adding the
-// cluster/evidence variables run.sh reads.
-func (p *MaaSPlatform) run(ctx context.Context, action string) error {
-	cmd := exec.CommandContext(ctx, p.runScript, action)
-	cmd.Dir = filepath.Dir(p.runScript)
-	cmd.Env = append(os.Environ(), "LOCAL_ENV_CLUSTER="+p.cluster)
-	if p.evidenceRoot != "" {
-		cmd.Env = append(cmd.Env, "LOCAL_ENV_EVIDENCE_ROOT="+p.evidenceRoot)
+// Kind cannot resolve a named image USER with runAsNonRoot. Current product
+// images already use a numeric UID; older published images need this local patch.
+func (p *MaaSPlatform) patchKindImageIdentity(ctx context.Context, c *envconf.Config) (context.Context, error) {
+	raw, err := commandOutput(ctx, "docker", "image", "inspect", "--format", "{{.Config.User}}", p.images.extproc)
+	if err != nil {
+		return ctx, err
 	}
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("run.sh %s (cluster %s): %w", action, p.cluster, err)
+	user := strings.Split(strings.TrimSpace(string(raw)), ":")[0]
+	if uid, err := strconv.Atoi(user); err == nil && uid > 0 {
+		return ctx, nil
 	}
-	return nil
+	gvk := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}
+	for _, item := range []struct{ ns, name string }{
+		{gatewayNamespace, "payload-pre-processing"}, {gatewayNamespace, "payload-processing"},
+		{"models-as-a-service", "payload-processing-external-model"},
+		{gatewayNamespace, "payload-pre-processing-tenant-b"}, {gatewayNamespace, "payload-processing-tenant-b"},
+		{"ai-tenant-tenant-b", "payload-processing-external-model-tenant-b"},
+	} {
+		if _, err := funcs.WaitForResource(gvk, item.ns, item.name, 2*time.Minute)(ctx, c); err != nil {
+			return ctx, err
+		}
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(gvk)
+		obj.SetName(item.name)
+		obj.SetNamespace(item.ns)
+		patch := []byte(`{"spec":{"template":{"spec":{"securityContext":{"runAsUser":65532,"runAsGroup":65532,"fsGroup":65532}}}}}`)
+		if err := c.Client().Resources().Patch(ctx, obj, k8s.Patch{PatchType: types.MergePatchType, Data: patch}); err != nil {
+			return ctx, err
+		}
+	}
+	return ctx, nil
 }

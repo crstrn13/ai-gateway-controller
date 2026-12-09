@@ -43,7 +43,7 @@ func TestPreAuthTrustBoundary(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read run-owned CA: %v", err)
 			}
-			key, err := mintMaaSKey(ctx, apiFwd.Addr(), caPEM)
+			key, err := mintMaaSKey(ctx, t, c, apiFwd.Addr(), caPEM)
 			if err != nil {
 				t.Fatalf("mint MaaS key: %v", err)
 			}

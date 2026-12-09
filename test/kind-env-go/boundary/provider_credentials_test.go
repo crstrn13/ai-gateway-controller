@@ -7,7 +7,7 @@ import (
 
 // manifestPath resolves a kind-env manifest relative to this package.
 func manifestPath(name string) string {
-	return filepath.Join("..", "..", "kind-env", "manifests", name)
+	return filepath.Join("..", "manifests", name)
 }
 
 // TestProviderCredentialFixturesEnforceKeys asserts the backend manifest contract: every

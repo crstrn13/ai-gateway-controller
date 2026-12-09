@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/opendatahub-io/ai-gateway-controller/test/kind-env-go/boundary"
+	appsv1 "k8s.io/api/apps/v1"
+
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 
@@ -36,7 +39,21 @@ func TestProviderCredentialEnforcement(t *testing.T) {
 			if !pool.AppendCertsFromPEM(caPEM) {
 				t.Fatalf("invalid run CA PEM")
 			}
-			for _, backend := range []string{"provider-a", "provider-b"} {
+			for _, fixture := range []struct{ service, deployment, key string }{
+				{"provider-a", "katan-a", "kind-only-dummy"},
+				{"provider-b", "katan-b", "kind-only-dummy"},
+				{"provider-a-tenant-b", "katan-a-tenant-b", "tenant-b-controller-only-reference"},
+				{"provider-b-tenant-b", "katan-b-tenant-b", "tenant-b-controller-only-reference"},
+				{"provider-a-legacy", "katan-transition", "transition-provider-key"},
+			} {
+				backend := fixture.service
+				var dep appsv1.Deployment
+				if err := c.Client().Resources().Get(ctx, fixture.deployment, apiNamespace, &dep); err != nil {
+					t.Fatal(err)
+				}
+				if len(dep.Spec.Template.Spec.Containers) == 0 || !boundary.EnforcesAPIKeys(dep.Spec.Template.Spec.Containers[0].Args, fixture.key) {
+					t.Fatalf("%s does not enforce the expected fixture credential", fixture.deployment)
+				}
 				fwd, err := funcs.PortForwardService(ctx, c, apiNamespace, backend, 8000)
 				if err != nil {
 					t.Fatalf("%s: port-forward: %v", backend, err)
@@ -47,7 +64,7 @@ func TestProviderCredentialEnforcement(t *testing.T) {
 						TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: backend + ".maas-system.svc"},
 					},
 				}
-				probeBackendCredentials(ctx, t, backend, fwd.URL("https"), httpsClient)
+				probeBackendCredentials(ctx, t, backend, fwd.URL("https"), fixture.key, httpsClient)
 				fwd.Close()
 			}
 			return ctx
@@ -57,9 +74,8 @@ func TestProviderCredentialEnforcement(t *testing.T) {
 }
 
 // probeBackendCredentials runs the four direct credential probes against one katan backend.
-func probeBackendCredentials(ctx context.Context, t *testing.T, name, baseURL string, httpsClient *http.Client) {
+func probeBackendCredentials(ctx context.Context, t *testing.T, name, baseURL, fixtureKey string, httpsClient *http.Client) {
 	t.Helper()
-	const fixtureKey = "kind-only-dummy"
 	client := gateway.New(baseURL, gateway.WithHTTPClient(httpsClient))
 	body := map[string]any{"model": "demo", "messages": []map[string]any{{"role": "user", "content": "credential-fixture"}}}
 	path := "/v1/chat/completions"

@@ -1,0 +1,15 @@
+apiVersion: llm-d.ai/v1alpha1
+kind: PayloadProcessorConfig
+plugins:
+- type: body-field-to-header
+  name: model-extractor
+  parameters:
+    fieldName: model
+    headerName: X-Gateway-Model-Name
+- type: model-provider-resolver
+profiles:
+- name: default
+  plugins:
+    request:
+    - pluginRef: model-extractor
+    - pluginRef: model-provider-resolver

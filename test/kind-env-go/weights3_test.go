@@ -4,6 +4,7 @@ package kindenv
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -11,12 +12,12 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 
 	inferencev1alpha1 "github.com/opendatahub-io/ai-gateway-controller/api/inference/v1alpha1"
+	"github.com/opendatahub-io/ai-gateway-controller/pkg/envelope"
 	"github.com/praxis-proxy/dockyard/funcs"
 	"github.com/praxis-proxy/dockyard/gateway"
 	"github.com/praxis-proxy/dockyard/stats"
@@ -25,7 +26,7 @@ import (
 // Stage 3 (three-recorder scenarios) from e2e-static-provider-weights.py. Three
 // credential-enforcing proof recorders (proof-a/b/c, each stamping its PROVIDER_NAME into
 // the response) let a three-way weighted split be qualified with a Pearson chi-square
-// goodness-of-fit at df=2: both 2:1:1 and 50:25:25 must fit the same 2/3:1/6:1/6
+// goodness-of-fit at df=2: both 2:1:1 and 50:25:25 must fit the same 1/2:1/4:1/4
 // distribution (ratio-equivalence — small integers normalize like percentages). This
 // provisions the three proof backends + providers, proves the split, and tears them down.
 var proofProviders = []string{"provider-proof-a", "provider-proof-b", "provider-proof-c"}
@@ -33,13 +34,14 @@ var proofProviders = []string{"provider-proof-a", "provider-proof-b", "provider-
 func TestThreeProviderWeights(t *testing.T) {
 	f := features.New("Three-provider weights: 2:1:1 and 50:25:25 fit a chi-square goodness-of-fit (df=2)").
 		Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+			t.Cleanup(func() {
+				cleanup, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+				defer cancel()
+				teardownProofStack(cleanup, t, c)
+			})
 			if err := provisionProofStack(ctx, t, c); err != nil {
 				t.Fatalf("provision proof stack: %v", err)
 			}
-			return ctx
-		}).
-		Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-			teardownProofStack(ctx, t, c)
 			return ctx
 		}).
 		Assess("2:1:1 and 50:25:25 weighted splits both fit the expected distribution", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
@@ -60,6 +62,7 @@ func TestThreeProviderWeights(t *testing.T) {
 				{"ratio-2-1-1", [3]int{2, 1, 1}},
 				{"percent-50-25-25", [3]int{50, 25, 25}},
 			}
+			var previous envelope.Envelope
 			for _, tc := range cases {
 				if err := setProofWeights(ctx, c, tc.weights); err != nil {
 					t.Fatalf("%s: set weights: %v", tc.name, err)
@@ -69,9 +72,30 @@ func TestThreeProviderWeights(t *testing.T) {
 				}, 3*time.Minute); err != nil {
 					t.Fatalf("%s: overlay did not converge on three candidates: %v", tc.name, err)
 				}
-				_ = sampleProofSplit(ctx, authed, demoPath, 60) // warm up
+				wire, err := waitWireWeights(ctx, c, map[string]int{"provider-provider-proof-a": tc.weights[0], "provider-provider-proof-b": tc.weights[1], "provider-provider-proof-c": tc.weights[2]})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if previous.Revision.Value != "" && (wire.Revision.Value == previous.Revision.Value || wire.Provenance.SourceGeneration != previous.Provenance.SourceGeneration+1) {
+					t.Error("ratio-equivalent weights did not publish a distinct next revision")
+				}
+				previous = wire
 
 				counts := sampleProofSplit(ctx, authed, demoPath, 600)
+				after, err := overlayContent(ctx, c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var afterWire envelope.Envelope
+				if err := json.Unmarshal([]byte(after), &afterWire); err != nil {
+					t.Fatal(err)
+				}
+				if afterWire.Revision != wire.Revision {
+					t.Error("serving configuration changed during weighted sampling")
+				}
+				if counts["failed"] != 0 {
+					t.Errorf("%s: %d failed requests", tc.name, counts["failed"])
+				}
 				weights := map[string]int{"a": tc.weights[0], "b": tc.weights[1], "c": tc.weights[2]}
 				fits, ok, r := stats.FitsDistribution(counts, weights, statisticalAlpha)
 				t.Logf("%s: counts=%v expected=%v χ²=%.3f df=%d", tc.name, counts, r.Expected, r.Statistic, r.DegreesOfFreedom)
@@ -108,7 +132,9 @@ func TestThreeProviderWeights(t *testing.T) {
 					return
 				}
 				// Let the ext-proc roll back onto a pod that can mount the restored key.
-				_ = waitDeploymentRolledOut(ctx, c, tenantNamespace, extDeployment, 2*time.Minute)
+				if err := waitDeploymentRolledOut(ctx, c, tenantNamespace, extDeployment, 2*time.Minute); err != nil {
+					t.Errorf("restore proof-c runtime: %v", err)
+				}
 			}()
 
 			// Remove proof-c's auth credential (key only; the Secret stays so its ext-proc
@@ -134,13 +160,12 @@ func TestThreeProviderWeights(t *testing.T) {
 			}
 			defer gwFwd.Close()
 			authed := gateway.New(gwFwd.URL("http"), gateway.WithBearer(key), gateway.WithTimeout(30*time.Second))
-			_ = sampleProofSplit(ctx, authed, "/"+tenantNamespace+"/demo/v1/chat/completions", 40) // warm up
 			counts := sampleProofSplit(ctx, authed, "/"+tenantNamespace+"/demo/v1/chat/completions", 120)
 			t.Logf("unready-withdrawal counts=%v", counts)
 			if counts["c"] != 0 {
 				t.Errorf("withdrawn proof-c still served %d requests", counts["c"])
 			}
-			if counts["a"] == 0 || counts["b"] == 0 {
+			if counts["a"] == 0 || counts["b"] == 0 || counts["failed"] != 0 {
 				t.Errorf("healthy siblings did not both serve: %v", counts)
 			}
 			return ctx
@@ -163,7 +188,13 @@ func sampleProofSplit(ctx context.Context, client *gateway.Client, path string, 
 			defer wg.Done()
 			defer func() { <-sem }()
 			resp, err := client.Post(ctx, path, payload)
-			if err != nil || resp.StatusCode != 200 {
+			if err != nil {
+				results[idx] = "failed:transport"
+				return
+			}
+			if resp.StatusCode != 200 {
+				results[idx] = fmt.Sprintf("failed:http-%d", resp.StatusCode)
+				fmt.Printf("proof fixture sample %d HTTP %d: %s\n", idx, resp.StatusCode, truncate(resp.String(), 200))
 				return
 			}
 			results[idx] = classifyProof(resp.String())
@@ -172,7 +203,13 @@ func sampleProofSplit(ctx context.Context, client *gateway.Client, path string, 
 	wg.Wait()
 	counts := map[string]int{"a": 0, "b": 0, "c": 0}
 	for _, r := range results {
-		if r != "" {
+		if r == "" {
+			counts["failed"]++
+			counts["failed:attribution"]++
+		} else if strings.HasPrefix(r, "failed:") {
+			counts["failed"]++
+			counts[r]++
+		} else {
 			counts[r]++
 		}
 	}
@@ -180,6 +217,15 @@ func sampleProofSplit(ctx context.Context, client *gateway.Client, path string, 
 }
 
 func classifyProof(body string) string {
+	var receipt struct {
+		TLS        bool `json:"tls"`
+		SNI        bool `json:"sni_ok"`
+		Authority  bool `json:"authority_ok"`
+		Credential bool `json:"credential_ok"`
+	}
+	if json.Unmarshal([]byte(body), &receipt) != nil || !receipt.TLS || !receipt.SNI || !receipt.Authority || !receipt.Credential {
+		return ""
+	}
 	switch {
 	case strings.Contains(body, "proof-a"):
 		return "a"
@@ -195,9 +241,6 @@ func classifyProof(body string) string {
 // --- provisioning ---
 
 func provisionProofStack(ctx context.Context, t *testing.T, c *envconf.Config) error {
-	if _, err := funcs.LoadImage(nativeClusterName, recorderImage, true)(ctx, c); err != nil {
-		t.Logf("kind load %s (continuing): %v", recorderImage, err)
-	}
 	for _, p := range proofProviders {
 		token := "proof-key-" + p
 		if err := ensureSecret(ctx, c, tenantNamespace, p+"-credentials", token); err != nil {
@@ -207,15 +250,16 @@ func provisionProofStack(ctx context.Context, t *testing.T, c *envconf.Config) e
 			return err
 		}
 	}
-	if _, err := funcs.Manifest("../kind-env/manifests/provider-selection-proof.yaml")(ctx, c); err != nil {
+	if _, err := recorderManifest("provider-selection-proof.yaml")(ctx, c); err != nil {
 		return fmt.Errorf("apply proof backends: %w", err)
 	}
 	for _, suffix := range []string{"a", "b", "c"} {
 		if err := waitDeploymentRolledOut(ctx, c, apiNamespace, "provider-selection-proof-"+suffix, 3*time.Minute); err != nil {
-			return fmt.Errorf("proof-%s backend not ready (is %s loaded?): %w", suffix, recorderImage, err)
+			return fmt.Errorf("proof-%s backend not ready (is %s loaded?): %w", suffix, platformImagesFromEnv().providerRecorder, err)
 		}
+		verifyRuntimeImage(ctx, t, c, apiNamespace, "provider-selection-proof-"+suffix, platformImagesFromEnv().providerRecorder)
 	}
-	if _, err := funcs.Manifest("../kind-env/manifests/provider-proof-external-providers.yaml")(ctx, c); err != nil {
+	if _, err := funcs.Manifest("manifests/provider-proof-external-providers.yaml")(ctx, c); err != nil {
 		return fmt.Errorf("apply proof providers: %w", err)
 	}
 	for _, p := range proofProviders {
@@ -235,32 +279,24 @@ func provisionProofStack(ctx context.Context, t *testing.T, c *envconf.Config) e
 func teardownProofStack(ctx context.Context, t *testing.T, c *envconf.Config) {
 	if err := restoreDemoModelBaseline(ctx, c); err != nil {
 		t.Errorf("restore demo-model: %v", err)
+		return
 	}
 	if err := waitOverlay(ctx, c, "a", 2*time.Minute); err != nil {
 		t.Errorf("demo-model did not reconverge on provider-a: %v", err)
+		return
 	}
 	for _, p := range proofProviders {
-		ep := &inferencev1alpha1.ExternalProvider{ObjectMeta: metav1.ObjectMeta{Name: p, Namespace: tenantNamespace}}
-		_ = c.Client().Resources().Delete(ctx, ep)
-		_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			var live inferencev1alpha1.ExternalProvider
-			if err := c.Client().Resources().Get(ctx, p, tenantNamespace, &live); err != nil {
-				return nil //nolint:nilerr // gone is success
-			}
-			if len(live.Finalizers) == 0 {
-				return nil
-			}
-			live.Finalizers = nil
-			return c.Client().Resources().Update(ctx, &live)
-		})
+		if !cleanupProviderFixture(ctx, t, c, p, p+"-credentials", p+"-backend-credential") {
+			return
+		}
 	}
 	for _, suffix := range []string{"a", "b", "c"} {
-		_ = c.Client().Resources().Delete(ctx, deploymentObj(apiNamespace, "provider-selection-proof-"+suffix))
-		_ = c.Client().Resources().Delete(ctx, serviceObj(apiNamespace, "provider-proof-"+suffix+"-ext"))
+		deleteFixture(ctx, t, c, deploymentObj(apiNamespace, "provider-selection-proof-"+suffix))
+		deleteFixture(ctx, t, c, serviceObj(apiNamespace, "provider-proof-"+suffix+"-ext"))
 	}
-	// Credential secrets intentionally left (the controller does not prune their ext-proc
-	// projection — see the translation teardown note).
-	_ = waitDeploymentRolledOut(ctx, c, tenantNamespace, extDeployment, 2*time.Minute)
+	if err := waitDeploymentRolledOut(ctx, c, tenantNamespace, extDeployment, 2*time.Minute); err != nil {
+		t.Errorf("restore runtime: %v", err)
+	}
 }
 
 // clearSecretKey removes a single data key from a Secret (leaving the Secret in place so a

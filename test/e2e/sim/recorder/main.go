@@ -8,7 +8,7 @@
 //
 // Deliberately HTTP-only and credential-free: that keeps provider-selection a
 // self-contained Tier-1 test (no cert-manager / Authorino). The richer
-// TLS/credential/translation recorder in test/kind-env is a separate, heavier
+// TLS/credential/translation recorder in test/kind-env-go is a separate, heavier
 // concern and is not what this replaces.
 //
 // Config (env): PROVIDER_NAME (required, free-form identity), LISTEN_ADDR

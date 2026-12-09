@@ -20,10 +20,14 @@ Services.
 
 ## Kind integration environment
 
-The [Kind environment](./test/kind-env/README.md) provides reproducible
+The [Dockyard Kind environment](./test/kind-env-go/README.md) provides reproducible
 functional integration and routing validation using pinned source revisions
 and locally loaded images. It is isolated from production manifests and
 records evidence for every qualification run.
+
+Run `make test-kind-env` for native provisioning and qualification, or
+`make test-kind-env-contracts` for cluster-free contracts. The
+[coverage ledger](./test/kind-env-go/COVERAGE.md) tracks migration validation.
 
 See [Amazon Bedrock Mantle ExternalModels](./docs/external-model-bedrock-mantle.md)
 for the provider identifier, authentication, endpoint, and API scope.

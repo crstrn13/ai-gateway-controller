@@ -25,11 +25,10 @@ that a historical RHOAI image served it. Release qualification also depends on
 the Praxis AI and ExtProc changes used by AIGC #151 being released and tested
 with their published images.
 
-The Kind harness also has an opt-in live check through the deployed Gateway:
-`python3 test/kind-env/e2e-api-translation.py --scope externalmodel --live-provider bedrock`.
-It reads a single `Bedrock - <API key>` entry from the developer's local
-`~/rhoai/provider-keys.md`. The default Mantle region is `us-east-1` and the
-default model is `openai.gpt-oss-20b`; set `BEDROCK_MANTLE_REGION` or
-`BEDROCK_MANTLE_MODEL` to override them. The normal deterministic Kind run
-uses only the local credential-checking recorder. The opt-in live check saves
-no provider key or response content in its evidence.
+The [Dockyard harness](../test/kind-env-go/README.md) also has an opt-in live
+check through the deployed Gateway:
+`make test-kind-env KIND_ENV_RUN=TestLiveProviderTranslation KIND_ENV_FLAGS='--live-provider=bedrock'`.
+Set `LIVE_BEDROCK_KEY_FILE` to a file containing only the API key, and explicitly
+set `LIVE_BEDROCK_MODEL` and `BEDROCK_MANTLE_REGION`. The normal deterministic
+Kind run uses only the local credential-checking recorder. The opt-in live
+check saves no provider key or response content in its evidence.

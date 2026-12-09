@@ -30,7 +30,7 @@ func TestAdministrativeSwitch(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read run-owned CA: %v", err)
 			}
-			key, err := mintMaaSKey(ctx, apiFwd.Addr(), caPEM)
+			key, err := mintMaaSKey(ctx, t, c, apiFwd.Addr(), caPEM)
 			if err != nil {
 				t.Fatalf("mint MaaS key: %v", err)
 			}
@@ -69,12 +69,12 @@ func TestAdministrativeSwitch(t *testing.T) {
 				if err := patchExternalModelWeights(ctx, c, tc.weightA, tc.weightB); err != nil {
 					t.Fatalf("%s: set weights: %v", tc.name, err)
 				}
-				if err := waitOverlayStable(ctx, c, 3*time.Minute); err != nil {
+				if _, err := waitWireWeights(ctx, c, map[string]int{"provider-provider-a": tc.weightA, "provider-provider-b": tc.weightB}); err != nil {
 					t.Fatalf("%s: overlay did not stabilize: %v", tc.name, err)
 				}
 				counts := sampleProviderSplit(ctx, authed, demoPath, samples)
 				t.Logf("%s: counts=%v", tc.name, counts)
-				if counts[tc.wantActive] < samples*9/10 {
+				if counts[tc.wantActive] != samples {
 					t.Errorf("%s: active provider %q served %d/%d requests", tc.name, tc.wantActive, counts[tc.wantActive], samples)
 				}
 				if counts[tc.wantDisabled] != 0 {

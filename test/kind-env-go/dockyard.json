@@ -1,0 +1,32 @@
+{
+  "package": "./test/kind-env-go",
+  "tags": ["e2e"],
+  "cluster_prefix": "aigc",
+  "estimated_seconds": {
+    "TestWithdrawalMatrix": 1900,
+    "TestProviderRemovalDrain": 870,
+    "TestProviderTranslationMatrix": 1120,
+    "TestTranslationStreamLifecycle": 1000,
+    "TestEqualSelectionAndAffinity": 600,
+    "TestThreeProviderWeights": 690,
+    "TestStaticProviderWeights": 270,
+    "TestProviderSetTransition": 180,
+    "TestOverlayConvergence": 180,
+    "TestLastKnownGood": 150,
+    "TestAdministrativeSwitch": 150,
+    "TestIPPTranslationMigration": 100,
+    "TestIPPTranslationMigrationRestart": 100,
+    "TestLiveProviderTranslation": 0
+  },
+  "environment": [
+    {"name": "AI_CONTROLLER_IMAGE", "value": "kind-qualification-controller:{cluster}"},
+    {"name": "MAAS_CONTROLLER_IMAGE", "value": "kind-qualification-maas-controller:{cluster}"},
+    {"name": "MAAS_API_IMAGE", "value": "kind-qualification-maas-api:{cluster}"},
+    {"name": "PROVIDER_RECORDER_IMAGE", "value": "kind-qualification-recorder:{cluster}"},
+    {"name": "KATAN_KIND_IMAGE", "value": "kind-qualification-katan:{cluster}"},
+    {"name": "EXTPROC_IMAGE", "value": "kind-qualification-extproc:{cluster}", "unless": {"EXTPROC_IMAGE_MODE": "published"}},
+    {"name": "MAAS_API_RUNTIME_IMAGE", "unset": true}
+  ],
+  "docker_containers": ["{cluster}-registry"],
+  "docker_networks": ["{cluster}-registry-net"]
+}

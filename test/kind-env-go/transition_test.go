@@ -32,7 +32,7 @@ func TestProviderSetTransition(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read run-owned CA: %v", err)
 			}
-			key, err := mintMaaSKey(ctx, apiFwd.Addr(), caPEM)
+			key, err := mintMaaSKey(ctx, t, c, apiFwd.Addr(), caPEM)
 			if err != nil {
 				t.Fatalf("mint MaaS key: %v", err)
 			}
@@ -63,7 +63,7 @@ func TestProviderSetTransition(t *testing.T) {
 			if err := waitActiveProviders(ctx, c, true, false, 2*time.Minute); err != nil {
 				t.Fatalf("A-only did not converge: %v", err)
 			}
-			if counts := sampleProviderSplit(ctx, authed, demoPath, 60); counts["b"] != 0 || counts["a"] < 54 {
+			if counts := sampleProviderSplit(ctx, authed, demoPath, 60); counts["b"] != 0 || counts["a"] != 60 {
 				t.Errorf("A-only split = %v, want all A", counts)
 			}
 
@@ -75,7 +75,7 @@ func TestProviderSetTransition(t *testing.T) {
 				t.Fatalf("A+B did not converge: %v", err)
 			}
 			shared := sampleProviderSplit(ctx, authed, demoPath, 120)
-			if shared["a"] == 0 || shared["b"] == 0 {
+			if shared["a"] == 0 || shared["b"] == 0 || shared["failed"] != 0 {
 				t.Errorf("A+B split = %v, want both providers to receive traffic", shared)
 			}
 
@@ -86,7 +86,7 @@ func TestProviderSetTransition(t *testing.T) {
 			if err := waitActiveProviders(ctx, c, true, false, 2*time.Minute); err != nil {
 				t.Fatalf("A-only did not reconverge: %v", err)
 			}
-			if counts := sampleProviderSplit(ctx, authed, demoPath, 60); counts["b"] != 0 || counts["a"] < 54 {
+			if counts := sampleProviderSplit(ctx, authed, demoPath, 60); counts["b"] != 0 || counts["a"] != 60 {
 				t.Errorf("post-transition split = %v, want all A (B fully drained)", counts)
 			}
 			return ctx
@@ -101,6 +101,10 @@ func waitActiveProviders(ctx context.Context, c *envconf.Config, wantA, wantB bo
 	stable := 0
 	var last overlayState
 	return funcs.Retry(ctx, timeout, 2*time.Second, fmt.Sprintf("providers converged a=%v b=%v", wantA, wantB), func(ctx context.Context) error {
+		if err := modelRouteReady(ctx, c); err != nil {
+			stable = 0
+			return err
+		}
 		st, err := readOverlayState(ctx, c)
 		if err != nil {
 			return err

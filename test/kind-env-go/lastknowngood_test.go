@@ -20,14 +20,11 @@ import (
 	"github.com/praxis-proxy/dockyard/gateway"
 )
 
-// Stage 2 (increment 7): the last-known-good assertions ported from e2e-extproc.sh
-// (22/23). Feeding the routing-overlay ConfigMap invalid content must not take the data
-// plane down: the ext-proc keeps the last valid revision serving, so once the system
-// re-converges the mounted / accepted / serving digests all equal the prior valid
-// digest and requests still return 200. Restoring valid content recovers cleanly.
+// Invalid mounted content must be rejected while the prior accepted snapshot
+// continues serving. Restoring valid content then reconverges all digests.
 func TestLastKnownGood(t *testing.T) {
 	f := features.New("Last-known-good: invalid overlay keeps the last valid revision serving").
-		Assess("invalid overlay content converges back to the last valid digest and keeps serving 200, then recovers", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		Assess("invalid mounted overlay is rejected while the prior revision serves, then recovers", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 			apiFwd, err := funcs.PortForwardService(ctx, c, apiNamespace, maasAPIService, maasAPIHTTPSPort)
 			if err != nil {
 				t.Fatalf("port-forward maas-api: %v", err)
@@ -37,7 +34,7 @@ func TestLastKnownGood(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read run-owned CA: %v", err)
 			}
-			key, err := mintMaaSKey(ctx, apiFwd.Addr(), caPEM)
+			key, err := mintMaaSKey(ctx, t, c, apiFwd.Addr(), caPEM)
 			if err != nil {
 				t.Fatalf("mint MaaS key: %v", err)
 			}
@@ -74,16 +71,18 @@ func TestLastKnownGood(t *testing.T) {
 				}
 			}()
 
-			// 22. Corrupt the overlay ConfigMap; the ext-proc must keep the last valid
-			// revision serving, re-converging mounted/accepted/serving on validDigest.
+			injectedAt := time.Now()
 			if err := setOverlayContent(ctx, c, "{invalid-overlay"); err != nil {
 				t.Fatalf("write invalid overlay: %v", err)
 			}
-			if err := waitLastKnownGood(ctx, c, "a", validDigest, 3*time.Minute); err != nil {
+			if err := waitLastKnownGood(ctx, c, validDigest, injectedAt, 3*time.Minute); err != nil {
 				t.Fatalf("did not hold last-known-good: %v", err)
 			}
 			lkg := postChat(ctx, t, authed, demoPath, chat)
 			assertStatus(t, lkg, http.StatusOK, "last_known_good")
+			if classifyKatan(lkg.String()) != "a" {
+				t.Error("last-known-good request did not reach the prior provider A")
+			}
 
 			// 23 is asserted by the deferred restore + overlay re-convergence on A.
 			return ctx
@@ -117,58 +116,44 @@ func setOverlayContent(ctx context.Context, c *envconf.Config, content string) e
 	})
 }
 
-// lastKnownGoodState reads what the ext-proc actually has — the mounted overlay file
-// (digest + active provider) and the accepted/serving digests from its logs — ignoring
-// the ConfigMap, which may hold invalid content. This is e2e-extproc.sh's
-// last_known_good_state.
-func lastKnownGoodState(ctx context.Context, c *envconf.Config) (st overlayState, err error) {
-	mounted, err := funcs.ExecInDeployment(ctx, c, tenantNamespace, extDeployment, "cat", overlayMountPath)
-	if err != nil {
-		return st, err
-	}
-	if d, derr := envelope.ComputeDigestFromWire([]byte(mounted)); derr == nil {
-		st.mounted = d
-	}
-	st.activeA = strings.Contains(mounted, "provider-provider-a")
-	st.activeB = strings.Contains(mounted, "provider-provider-b")
-
-	logs, err := funcs.DeploymentLogs(ctx, c, tenantNamespace, extDeployment, "", 200)
-	if err != nil {
-		return st, err
-	}
-	st.accepted, st.serving = lastRevisions(logs)
-	return st, nil
-}
-
-// waitLastKnownGood polls until the mounted/accepted/serving digests all equal
-// expectedDigest with the wanted provider active, stable for two samples.
-func waitLastKnownGood(ctx context.Context, c *envconf.Config, wanted, expectedDigest string, timeout time.Duration) error {
+// Require a rejection emitted after this injection, with invalid bytes actually
+// mounted. A stale valid projection cannot satisfy the check before kubelet syncs.
+func waitLastKnownGood(ctx context.Context, c *envconf.Config, expectedDigest string, injectedAt time.Time, timeout time.Duration) error {
 	stable := 0
-	var last overlayState
-	return funcs.Retry(ctx, timeout, 2*time.Second, fmt.Sprintf("last-known-good %q@%s", wanted, expectedDigest), func(ctx context.Context) error {
-		st, err := lastKnownGoodState(ctx, c)
+	return funcs.Retry(ctx, timeout, 2*time.Second, "last-known-good rejection", func(ctx context.Context) error {
+		mounted, err := funcs.ExecInDeployment(ctx, c, tenantNamespace, extDeployment, "cat", overlayMountPath)
 		if err != nil {
 			return err
 		}
-		if held(st, wanted, expectedDigest) && st == last {
-			stable++
-		} else {
+		if strings.TrimSpace(mounted) != "{invalid-overlay" {
 			stable = 0
+			return fmt.Errorf("invalid overlay is not yet mounted")
 		}
-		last = st
+		logs, err := funcs.DeploymentLogs(ctx, c, tenantNamespace, extDeployment, "", 200)
+		if err != nil {
+			return err
+		}
+		accepted, serving := lastRevisions(logs)
+		rejected := false
+		for _, line := range strings.Split(logs, "\n") {
+			line = ansiRE.ReplaceAllString(line, "")
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			at, err := time.Parse(time.RFC3339Nano, fields[0])
+			if err == nil && !at.Before(injectedAt) && strings.Contains(line, "overlay reload failed") && strings.Contains(line, "retained_serving_revision="+expectedDigest) {
+				rejected = true
+			}
+		}
+		if !rejected || accepted != expectedDigest || serving != expectedDigest {
+			stable = 0
+			return fmt.Errorf("fresh rejection=%v accepted=%s serving=%s", rejected, accepted, serving)
+		}
+		stable++
 		if stable >= 2 {
 			return nil
 		}
-		return fmt.Errorf("not yet 2 stable samples: %+v", st)
+		return fmt.Errorf("waiting for two stable retained-snapshot samples")
 	})
-}
-
-func held(st overlayState, wanted, expectedDigest string) bool {
-	if st.mounted != expectedDigest || st.accepted != expectedDigest || st.serving != expectedDigest {
-		return false
-	}
-	if wanted == "a" {
-		return st.activeA && !st.activeB
-	}
-	return st.activeB && !st.activeA
 }

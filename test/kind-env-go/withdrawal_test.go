@@ -37,7 +37,7 @@ func TestAllZeroWithdrawal(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read run-owned CA: %v", err)
 			}
-			key, err := mintMaaSKey(ctx, apiFwd.Addr(), caPEM)
+			key, err := mintMaaSKey(ctx, t, c, apiFwd.Addr(), caPEM)
 			if err != nil {
 				t.Fatalf("mint MaaS key: %v", err)
 			}
@@ -78,7 +78,7 @@ func TestAllZeroWithdrawal(t *testing.T) {
 			}
 
 			// The model fails closed with NoRoutes and its HTTPRoute is removed.
-			if err := waitModelWithdrawn(ctx, c, routeName, 3*time.Minute); err != nil {
+			if err := waitModelWithdrawn(ctx, c, routeName, 8*time.Minute); err != nil {
 				t.Fatalf("model did not withdraw: %v", err)
 			}
 

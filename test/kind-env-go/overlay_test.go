@@ -4,6 +4,8 @@ package kindenv
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
@@ -63,7 +66,7 @@ func TestOverlayConvergence(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read run-owned CA: %v", err)
 			}
-			key, err := mintMaaSKey(ctx, apiFwd.Addr(), caPEM)
+			key, err := mintMaaSKey(ctx, t, c, apiFwd.Addr(), caPEM)
 			if err != nil {
 				t.Fatalf("mint MaaS key: %v", err)
 			}
@@ -171,12 +174,44 @@ func (s overlayState) converged(wanted string) bool {
 // (ext-proc log) digests — the Go form of e2e-extproc.sh's overlay_state.
 func readOverlayState(ctx context.Context, c *envconf.Config) (overlayState, error) {
 	var st overlayState
+	if err := waitDeploymentRolledOut(ctx, c, tenantNamespace, extDeployment, 10*time.Second); err != nil {
+		return st, err
+	}
+	var dep appsv1.Deployment
+	var plugins corev1.ConfigMap
+	if err := c.Client().Resources().Get(ctx, extDeployment, tenantNamespace, &dep); err != nil {
+		return st, err
+	}
+	if err := c.Client().Resources().Get(ctx, extDeployment+"-plugins", tenantNamespace, &plugins); err != nil {
+		return st, err
+	}
+	config := plugins.Data["extproc.yaml"]
+	if config == "" || dep.Spec.Template.Annotations["ai-gateway-controller.opendatahub.io/extproc-config-sha256"] != fmt.Sprintf("%x", sha256.Sum256([]byte(config))) {
+		return st, fmt.Errorf("runtime template hash differs from published config")
+	}
+	mountedConfig, err := funcs.ExecInDeployment(ctx, c, tenantNamespace, extDeployment, "cat", "/etc/praxis/extproc.yaml")
+	if err != nil {
+		return st, err
+	}
+	if mountedConfig != config {
+		return st, fmt.Errorf("mounted runtime config differs from published config")
+	}
 	var cm corev1.ConfigMap
 	if err := c.Client().Resources().Get(ctx, overlayConfigMap, tenantNamespace, &cm); err != nil {
 		return st, fmt.Errorf("get configmap %s/%s: %w", tenantNamespace, overlayConfigMap, err)
 	}
 	content := cm.Data[overlayContentKey]
 	st.declared = cm.Annotations[contentDigestAnnotation]
+	var wire envelope.Envelope
+	if err := json.Unmarshal([]byte(content), &wire); err != nil {
+		return st, err
+	}
+	if wire.Provenance.SourceGeneration <= 0 || cm.Annotations["inference.opendatahub.io/routing-overlay-source-generation"] != fmt.Sprint(wire.Provenance.SourceGeneration) {
+		return st, fmt.Errorf("published source generation differs from wire generation")
+	}
+	if wire.Revision.Value != st.declared || wire.ContentDigest.Value != st.declared {
+		return st, fmt.Errorf("wire revision differs from declared content digest")
+	}
 	st.activeA = strings.Contains(content, "provider-provider-a")
 	st.activeB = strings.Contains(content, "provider-provider-b")
 	if content != "" {
@@ -291,6 +326,7 @@ func patchExternalModelWeights(ctx context.Context, c *envconf.Config, weightA, 
 		if err := r.Get(ctx, externalModelName, tenantNamespace, &em); err != nil {
 			return err
 		}
+		seen := map[string]bool{}
 		for i := range em.Spec.ExternalProviderRefs {
 			ref := &em.Spec.ExternalProviderRefs[i]
 			var w int
@@ -303,6 +339,10 @@ func patchExternalModelWeights(ctx context.Context, c *envconf.Config, weightA, 
 				continue
 			}
 			ref.Weight = &w
+			seen[ref.Ref.Name] = true
+		}
+		if !seen["provider-a"] || !seen["provider-b"] {
+			return fmt.Errorf("demo-model baseline provider-a/provider-b references are missing")
 		}
 		return r.Update(ctx, &em)
 	})
