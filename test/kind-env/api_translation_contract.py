@@ -5,6 +5,182 @@ import json
 import re
 
 
+def strict_sse_events(raw):
+    """Parse complete UTF-8 SSE frames; reject malformed JSON and partial frames."""
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    frames = text.split("\n\n")
+    if frames[-1].strip():
+        raise AssertionError("SSE ended inside an unterminated frame")
+    events = []
+    for frame in frames[:-1]:
+        name, data = "", []
+        for line in frame.split("\n"):
+            if line.startswith(":"):
+                continue
+            field, separator, value = line.partition(":")
+            if value.startswith(" "):
+                value = value[1:]
+            if field == "event":
+                name = value
+            elif field == "data" and (separator or line == "data"):
+                data.append(value)
+        if not data:
+            continue
+        payload = "\n".join(data)
+        try:
+            decoded = payload if payload == "[DONE]" else json.loads(payload)
+        except json.JSONDecodeError as error:
+            raise AssertionError("SSE data is not valid JSON") from error
+        if not isinstance(decoded, dict) and payload != "[DONE]":
+            raise AssertionError("SSE data must be an object or [DONE]")
+        events.append({"event": name, "data": decoded})
+    return events
+
+
+def assert_openai_stream(raw, *, model, text, finish_reason, usage=None, tool=None):
+    """Validate the single-choice synthetic OpenAI stream, including fragmented tools."""
+    events = strict_sse_events(raw)
+    assert events and events[-1]["data"] == "[DONE]", "missing terminal [DONE]"
+    assert all(event["data"] != "[DONE]" for event in events[:-1]), "events after [DONE]"
+    content, tools, observed_usage = [], {}, None
+    finished, role_seen = False, False
+    stream_id = None
+    for event in events[:-1]:
+        chunk = event["data"]
+        assert "error" not in chunk, "error in successful stream"
+        assert chunk.get("object") == "chat.completion.chunk", "invalid chunk object"
+        assert chunk.get("model") == model, "stream model identity changed"
+        assert chunk.get("id"), "missing stream identity"
+        stream_id = stream_id or chunk["id"]
+        assert chunk["id"] == stream_id, "stream identity changed"
+        if chunk.get("usage") is not None:
+            assert observed_usage is None, "duplicate usage"
+            observed_usage = chunk["usage"]
+        choices = chunk.get("choices")
+        assert isinstance(choices, list), "missing choices"
+        if not choices:
+            assert finished and chunk.get("usage") is not None, "unexpected empty choices"
+            continue
+        assert len(choices) == 1 and choices[0].get("index") == 0, "unexpected choice index"
+        assert not finished, "choice after finish reason"
+        choice = choices[0]
+        delta = choice.get("delta")
+        assert isinstance(delta, dict), "missing delta"
+        if "role" in delta:
+            assert delta["role"] == "assistant", "invalid assistant role"
+            role_seen = True
+        if delta.get("content") or delta.get("tool_calls"):
+            assert role_seen, "content before assistant role"
+        content.append(delta.get("content") or "")
+        for call in delta.get("tool_calls", []):
+            index = call.get("index")
+            assert isinstance(index, int) and index >= 0, "invalid tool index"
+            if index not in tools:
+                assert index == len(tools), "out-of-order tool index"
+                assert call.get("id") and call.get("type") == "function", "missing tool identity"
+                tools[index] = {"name": "", "arguments": ""}
+            function = call.get("function", {})
+            tools[index]["name"] += function.get("name") or ""
+            tools[index]["arguments"] += function.get("arguments") or ""
+        if choice.get("finish_reason") is not None:
+            assert choice["finish_reason"] == finish_reason, "wrong finish reason"
+            finished = True
+    assert role_seen and finished, "missing role or finish reason"
+    assert "".join(content) == text, "stream text differs"
+    if usage is not None:
+        assert isinstance(observed_usage, dict), "missing stream usage"
+        assert all(type(observed_usage.get(key)) is int and observed_usage[key] == count
+                   for key, count in usage.items()), "stream usage differs"
+    if tool is not None:
+        assert len(tools) == 1, "expected one tool call"
+        assert tools[0]["name"] == tool["name"], "tool name differs"
+        assert json.loads(tools[0]["arguments"]) == tool["arguments"], "tool arguments differ"
+    else:
+        assert not tools, "unexpected tool calls"
+    return events
+
+
+def assert_anthropic_stream(raw, *, model, text, stop_reason, usage):
+    """Validate text-only Anthropic framing, block lifecycle, stop reason and usage."""
+    events = strict_sse_events(raw)
+    message_events = [event for event in events if event["event"] != "ping"]
+    assert message_events and message_events[0]["event"] == "message_start", "missing message_start"
+    assert message_events[-1]["event"] == "message_stop", "missing terminal message_stop"
+    blocks, content, observed_usage = {}, [], {}
+    started, stopped, delta_seen = False, False, False
+    for event in events:
+        name, data = event["event"], event["data"]
+        assert isinstance(data, dict) and data.get("type") == name, "event/type mismatch"
+        if name == "ping":
+            continue
+        assert not stopped, "event after message_stop"
+        if name == "message_start":
+            assert not started, "duplicate message_start"
+            started = True
+            message = data.get("message", {})
+            assert message.get("model") == model and message.get("role") == "assistant", "wrong message identity"
+            assert message.get("id") and message.get("type") == "message", "missing message identity"
+            observed_usage.update(message.get("usage", {}))
+        elif name == "content_block_start":
+            index = data.get("index")
+            assert not delta_seen and index == len(blocks), "invalid block start"
+            block = data.get("content_block", {})
+            assert block.get("type") == "text", "unexpected content block"
+            blocks[index] = True
+            content.append(block.get("text", ""))
+        elif name in {"content_block_delta", "content_block_stop"}:
+            index = data.get("index")
+            assert not delta_seen and blocks.get(index) is True, "event for inactive block"
+            if name == "content_block_stop":
+                blocks[index] = False
+            else:
+                assert data.get("delta", {}).get("type") == "text_delta", "unexpected delta"
+                content.append(data["delta"]["text"])
+        elif name == "message_delta":
+            assert blocks and not any(blocks.values()) and not delta_seen, "message delta before blocks close"
+            assert data.get("delta", {}).get("stop_reason") == stop_reason, "wrong stop reason"
+            delta_seen = True
+            observed_usage.update(data.get("usage", {}))
+        elif name == "message_stop":
+            assert delta_seen, "message stopped before stop reason"
+            stopped = True
+        else:
+            raise AssertionError(f"unexpected Anthropic event: {name}")
+    assert "".join(content) == text, "stream text differs"
+    assert all(type(observed_usage.get(key)) is int and observed_usage[key] == count
+               for key, count in usage.items()), "stream usage differs"
+    return events
+
+
+def assert_failed_stream(raw, *, protocol, expect_error):
+    """Require partial content and failure, rather than a successful stream ending."""
+    assert protocol in {"openai", "anthropic"}, "unknown stream protocol"
+    events = strict_sse_events(raw)
+    content, has_error, terminal, finished = [], False, False, False
+    for event in events:
+        data = event["data"]
+        if data == "[DONE]":
+            terminal = True
+            continue
+        has_error = has_error or "error" in data
+        if protocol == "openai":
+            for choice in data.get("choices", []):
+                content.append(choice.get("delta", {}).get("content") or "")
+                finished = finished or choice.get("finish_reason") is not None
+        else:
+            if event["event"] == "content_block_delta":
+                content.append(data.get("delta", {}).get("text", ""))
+            terminal = terminal or event["event"] == "message_stop"
+            finished = finished or data.get("delta", {}).get("stop_reason") is not None
+    assert "".join(content) == "partial reply", "failure did not follow partial content"
+    assert not finished, "failed stream emitted a successful finish reason"
+    assert not terminal or has_error, "failed stream emitted a normal terminal without an error"
+    if expect_error:
+        assert has_error, "missing protocol error event"
+    return {"event_count": len(events), "terminal": terminal, "error_event": has_error}
+
+
 def chat_request_with_exact_json_size(
     size,
     *,

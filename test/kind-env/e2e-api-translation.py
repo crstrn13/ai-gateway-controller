@@ -24,6 +24,10 @@ import urllib.parse
 import urllib.request
 
 from api_translation_contract import (
+    assert_anthropic_stream,
+    assert_failed_stream,
+    assert_openai_stream,
+    strict_sse_events,
     authorino_authconfig_readiness,
     authorino_event_context,
     authorino_logged_header_facts,
@@ -125,7 +129,7 @@ def record(name, passed, details, *, abort_on_failure=True):
     RESULT["assertions"].append(item)
     save_json(RESULTS, RESULT)
     print(f"{item['result']} {name}: {details}")
-    if not passed and abort_on_failure:
+    if not passed and abort_on_failure and not RESULT.get("keep_going", False):
         raise RuntimeError(f"assertion failed: {name}")
 
 
@@ -238,6 +242,19 @@ def local_image_config_id(image):
     return f"sha256:{actual_digest}"
 
 
+def pod_runtime_identity_matches(identity):
+    runtime_id = str(identity.get("runtime_imageID", "")).removeprefix("containerd://")
+    pod_id = str(identity.get("pod_imageID", ""))
+    if "://" in pod_id:
+        pod_id = pod_id.split("://", 1)[1]
+    if pod_id == runtime_id:
+        return True
+    if "@sha256:" in pod_id:
+        pod_digest = pod_id.rsplit("@", 1)[1]
+        return any(str(ref).endswith("@" + pod_digest) for ref in identity.get("repoDigests", []))
+    return False
+
+
 def verify_controller_image():
     deployment = json.loads(kubectl(
         "-n", "opendatahub", "get", "deployment", "ai-gateway-controller", "-o", "json").stdout)
@@ -274,6 +291,7 @@ def verify_controller_image():
         runtime_status = runtime.get("status", {})
         pod["runtime_imageID"] = runtime_status.get("id")
         pod["repoTags"] = runtime_status.get("repoTags", [])
+        pod["repoDigests"] = runtime_status.get("repoDigests", [])
         pod["requested_tag_present"] = cri_reference in pod["repoTags"]
     desired = deployment.get("spec", {}).get("replicas", 1)
     matched = (
@@ -281,9 +299,8 @@ def verify_controller_image():
         and bool(local_config_id)
         and len(ready_pods) == desired
         and all(pod.get("requested_tag_present") is True
-                and str(pod.get("runtime_imageID", "")).removeprefix("containerd://")
-                == str(pod.get("pod_imageID", "")).removeprefix("containerd://")
-                == local_config_id
+                and pod_runtime_identity_matches(pod)
+                and str(pod.get("runtime_imageID", "")).removeprefix("containerd://") == local_config_id
                 for pod in ready_pods)
     )
     record("ai_gateway_controller_exact_image_loaded", matched, {
@@ -353,18 +370,6 @@ def verify_externalmodel_extproc_image():
         else:
             identity["requested_reference_present"] = cri_reference in identity["repoTags"]
         ready_pods.append(identity)
-
-    def pod_runtime_identity_matches(identity):
-        runtime_id = str(identity.get("runtime_imageID", "")).removeprefix("containerd://")
-        pod_id = str(identity.get("pod_imageID", ""))
-        if "://" in pod_id:
-            pod_id = pod_id.split("://", 1)[1]
-        if pod_id == runtime_id:
-            return True
-        if "@sha256:" in pod_id:
-            pod_digest = pod_id.rsplit("@", 1)[1]
-            return any(str(ref).endswith("@" + pod_digest) for ref in identity.get("repoDigests", []))
-        return False
 
     mode_valid = (
         (image_mode == "source" and not digest_reference)
@@ -731,7 +736,7 @@ def curl_request(name, url, body, *, raw_payload=None, auth_file=None, extra_hea
 
 def progressive_stream_request(name, url, body, *, extra_headers=None, record_result=True,
                                on_first_event=None, request_timeout=15,
-                               persist_first_event_payload=True):
+                               persist_first_event_payload=True, allow_incomplete=False):
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "http" or not parsed.hostname or not parsed.port:
         raise RuntimeError(f"progressive stream test requires a local HTTP URL: {url}")
@@ -762,7 +767,15 @@ def progressive_stream_request(name, url, body, *, extra_headers=None, record_re
         first_event_ms = (time.monotonic() - started) * 1000
         if on_first_event is not None:
             on_first_event()
-        response_body = b"".join(first_event) + response.read()
+        read_error = None
+        try:
+            remaining = response.read()
+        except http.client.IncompleteRead as error:
+            if not allow_incomplete:
+                raise
+            remaining = error.partial
+            read_error = "IncompleteRead"
+        response_body = b"".join(first_event) + remaining
         total_ms = (time.monotonic() - started) * 1000
         status = str(response.status)
         content_type = response.getheader("Content-Type", "")
@@ -771,6 +784,7 @@ def progressive_stream_request(name, url, body, *, extra_headers=None, record_re
     if record_result:
         RESULT["requests"].append({"name": name, "http_status": status, "curl_exit_status": 0,
                                    "path": path.split("?", 1)[0].rsplit("/", 1)[-1],
+                                   "transport_error": read_error,
                                    "first_event_latency_ms": round(first_event_ms, 1),
                                    "total_response_ms": round(total_ms, 1)})
     save_json(EVIDENCE / f"{name}-progressive-response.json", {
@@ -783,13 +797,15 @@ def progressive_stream_request(name, url, body, *, extra_headers=None, record_re
         "first_event_payload_saved": persist_first_event_payload,
         "first_event_bytes": len(b"".join(first_event)),
         "body_bytes": len(response_body),
+        "transport_error": read_error,
     })
     if record_result:
         save_json(RESULTS, RESULT)
     return 0, status, response_body, first_event_ms, total_ms, content_type
 
 
-def cancel_stream_request(url, body, *, extra_headers=None):
+def cancel_stream_request(url, body, *, extra_headers=None, on_first_event=None):
+    """Close both the response and connection while the backend stream is active."""
     parsed = urllib.parse.urlsplit(url)
     connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=15)
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {KEY_VALUE}"}
@@ -803,34 +819,118 @@ def cancel_stream_request(url, body, *, extra_headers=None):
     path = parsed.path or "/"
     if parsed.query:
         path += "?" + parsed.query
-    connection.request("POST", path, body=json.dumps(body, separators=(",", ":")), headers=headers)
-    response = connection.getresponse()
-    first_event = []
-    while True:
-        line = response.readline()
-        if not line:
+    response = None
+    try:
+        connection.request("POST", path, body=json.dumps(body, separators=(",", ":")), headers=headers)
+        response = connection.getresponse()
+        first_event = []
+        for _ in range(100):
+            line = response.readline()
+            if not line:
+                break
+            first_event.append(line)
+            if line in (b"\n", b"\r\n"):
+                break
+        if on_first_event is not None:
+            on_first_event()
+        return str(response.status), b"".join(first_event)
+    finally:
+        if response is not None:
+            response.close()
+        connection.close()
+
+
+def backend_stream_lifecycle(diagnostic_id, *, provider):
+    """Read request-scoped test-backend evidence without inspecting gateway internals."""
+    path = "/__test/stream-lifecycle?" + urllib.parse.urlencode({"id": diagnostic_id})
+    if not provider:
+        with urllib.request.urlopen(f"http://127.0.0.1:{RECORDER_PORT}{path}", timeout=5) as response:
+            return json.load(response)
+    host = "provider-translation-ext.maas-system.svc.cluster.local"
+    result = run([
+        "curl", "--noproxy", "*", "-fsS", "--connect-timeout", "2", "--max-time", "3",
+        "--cacert", str(PROVIDER_CA_FILE),
+        "--resolve", f"{host}:{PROVIDER_RECORDER_PORT}:127.0.0.1",
+        f"https://{host}:{PROVIDER_RECORDER_PORT}{path}",
+    ], timeout=5)
+    return json.loads(result.stdout)
+
+
+def wait_stream_terminated(diagnostic_id, expected_state, *, provider):
+    deadline = time.monotonic() + 10
+    state = {}
+    while time.monotonic() < deadline:
+        state = backend_stream_lifecycle(diagnostic_id, provider=provider)
+        if state.get("active") is False:
             break
-        first_event.append(line)
-        if line in (b"\n", b"\r\n"):
-            break
-    status = str(response.status)
-    connection.close()
-    return status, b"".join(first_event)
+        time.sleep(0.1)
+    record(f"{diagnostic_id}-backend-terminated",
+           state.get("diagnostic_id") == diagnostic_id
+           and state.get("active") is False and state.get("state") == expected_state, state)
+    return state
 
 
-def wait_for_cancelled_stream_drain():
-    """Allow Envoy to finish draining the canceled upstream stream.
-
-    The provider-aware fixture deliberately emits delayed SSE chunks. Closing
-    the downstream connection after the first event does not synchronously
-    complete Envoy's upstream cancellation. A subsequent request issued in
-    that small window can be rejected by the buffered pre-auth processor with
-    no body bytes available. This is a bounded synchronization gate, not a
-    retry of the canceled or subsequent HTTP response.
-    """
-    drain_seconds = 3
-    time.sleep(drain_seconds)
-    return drain_seconds
+def qualify_stream_failures(url, *, protocol, provider, auth_file, label):
+    """Prove mid-stream failure and recovery at the client and backend boundaries."""
+    observation_reader = provider_aware_observations if provider else observations
+    for mode in ("error", "truncate", "cancel"):
+        name = f"{label}-stream-{mode}"
+        diagnostic_id = compact_translation_diagnostic_id(ROUTE_TRACE_PREFIX, name)
+        body = {"model": "demo", "max_tokens": 32, "stream": True,
+                "messages": [{"role": "user", "content": f"translation-contract-stream-{mode}"}]}
+        headers = [f"x-ipp-diagnostic-id: {diagnostic_id}"]
+        expected_state = {"error": "error", "truncate": "truncated", "cancel": "cancelled"}[mode]
+        try:
+            if mode == "cancel":
+                def active_before_close():
+                    state = backend_stream_lifecycle(diagnostic_id, provider=provider)
+                    record(f"{name}-active-before-close", state.get("active") is True, state)
+                status, first_event = cancel_stream_request(
+                    url, body, extra_headers=headers, on_first_event=active_before_close)
+                record(f"{name}-received-event", status == "200" and b"data:" in first_event,
+                       {"http_status": status, "event_bytes": len(first_event)})
+                expected_state = "cancelled"
+            else:
+                _, status, raw, _, _, content_type = progressive_stream_request(
+                    name, url, body, extra_headers=headers, allow_incomplete=True)
+                save_json(EVIDENCE / f"{name}-events.json", json.loads(redact_text(json.dumps(strict_sse_events(raw)))))
+                record(f"{name}-stream-headers", status == "200" and content_type.startswith("text/event-stream"),
+                       {"http_status": status, "content_type": content_type})
+                failure = assert_failed_stream(raw, protocol=protocol, expect_error=mode == "error")
+                record(f"{name}-client-observes-failure", True, failure)
+                expected_state = "error" if mode == "error" else "truncated"
+        except (AssertionError, RuntimeError, OSError, ValueError) as exc:
+            record(f"{name}-client-contract", False, {"error": redact_text(str(exc))}, abort_on_failure=False)
+        try:
+            wait_stream_terminated(diagnostic_id, expected_state, provider=provider)
+            receipts = [item for item in observation_reader(required=True) if item.get("diagnostic_id") == diagnostic_id]
+            record(f"{name}-one-backend-request", len(receipts) == 1,
+                   {"request_count": len(receipts)})
+        except (AssertionError, RuntimeError, OSError, ValueError) as exc:
+            record(f"{name}-backend-contract", False, {"error": redact_text(str(exc))}, abort_on_failure=False)
+        try:
+            control_id = compact_translation_diagnostic_id(ROUTE_TRACE_PREFIX, name + "-control")
+            rc, status, raw = curl_request(
+                name + "-control", url,
+                {"model": "demo", "max_tokens": 32,
+                 "messages": [{"role": "user", "content": "recovery control"}]},
+                auth_file=auth_file, extra_headers=[f"x-ipp-diagnostic-id: {control_id}"])
+            response = json.loads(raw)
+            receipts = [item for item in observation_reader(required=True) if item.get("diagnostic_id") == control_id]
+            expected_path = "/v1/messages" if provider else "/v1/chat/completions"
+            valid = (response.get("type") == "message" and [
+                        (block.get("type"), block.get("text")) for block in response.get("content", [])
+                        if isinstance(block, dict)] == [("text", "translated reply")]
+                     if protocol == "anthropic" else
+                     response.get("choices", [{}])[0].get("message", {}).get("content") ==
+                     ("anthropic translated reply" if provider else "translated reply"))
+            record(f"{name}-control-recovers", rc == 0 and status == "200" and valid
+                   and response.get("model") == "demo"
+                   and len(receipts) == 1 and receipts[0].get("path") == expected_path
+                   and receipts[0].get("model") == ("mock-anthropic-model" if provider else "demo"),
+                   {"http_status": status, "request_count": len(receipts), "expected_path": expected_path})
+        except (AssertionError, RuntimeError, OSError, ValueError) as exc:
+            record(f"{name}-recovery-contract", False, {"error": redact_text(str(exc))}, abort_on_failure=False)
 
 
 def wait_for_externalmodel_route(stable_id, path, label):
@@ -1265,28 +1365,36 @@ def wait_rate_limit_policy(name):
     raise RuntimeError(f"TokenRateLimitPolicy {name} did not report Accepted=True and Enforced=True")
 
 
-def observations():
+def observations(*, required=False):
     if RECORDER_PORT is None:
+        if required:
+            raise RuntimeError("shared backend observation endpoint is unavailable")
         return []
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{RECORDER_PORT}/__test/observations", timeout=5) as response:
             body = response.read().decode()
     except (OSError, urllib.error.URLError):
+        if required:
+            raise
         return []
     return [json.loads(line) for line in body.splitlines() if line.strip()]
 
 
-def provider_aware_observations():
+def provider_aware_observations(*, required=False):
     if PROVIDER_RECORDER_PORT is None or PROVIDER_CA_FILE is None:
+        if required:
+            raise RuntimeError("provider observation endpoint is unavailable")
         return []
     host = "provider-translation-ext.maas-system.svc.cluster.local"
     resolve = f"{host}:{PROVIDER_RECORDER_PORT}:127.0.0.1"
     result = run([
-        "curl", "--noproxy", "*", "-sS", "--connect-timeout", "5", "--max-time", "10",
+        "curl", "--noproxy", "*", "-fsS", "--connect-timeout", "5", "--max-time", "10",
         "--cacert", str(PROVIDER_CA_FILE), "--resolve", resolve,
         f"https://{host}:{PROVIDER_RECORDER_PORT}/__test/observations",
     ], check=False, timeout=12)
     if result.returncode:
+        if required:
+            raise RuntimeError("could not read provider observations")
         return []
     return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
 
@@ -1719,11 +1827,14 @@ def externalmodel_runtime_snapshot(label):
     extproc_cm = json.loads(kubectl("-n", NAMESPACE, "get", "configmap",
         "payload-processing-external-model-plugins", "-o", "json").stdout)
     extproc_config = extproc_cm.get("data", {}).get("extproc.yaml", "")
+    # The tenant controller can replace this Deployment when translation
+    # permission changes. Absence is an unconverged snapshot, not an API error.
     deployment = json.loads(kubectl("-n", NAMESPACE, "get", "deployment",
-        "payload-processing-external-model", "-o", "json").stdout)
+        "payload-processing-external-model", "--ignore-not-found", "-o", "json").stdout or "{}")
     selector = deployment.get("spec", {}).get("selector", {}).get("matchLabels", {})
     label_selector = ",".join(f"{key}={value}" for key, value in sorted(selector.items()))
-    pod_list = json.loads(kubectl("-n", NAMESPACE, "get", "pods", "-l", label_selector, "-o", "json").stdout)
+    pod_list = (json.loads(kubectl("-n", NAMESPACE, "get", "pods", "-l", label_selector, "-o", "json").stdout)
+                if label_selector else {"items": []})
     pods = []
     for pod in pod_list.get("items", []):
         name = pod.get("metadata", {}).get("name", "")
@@ -1806,12 +1917,12 @@ def externalmodel_runtime_snapshot(label):
         "demo_model_candidate_clusters": sorted({candidate.get("cluster") for candidate in model_candidates}),
         "demo_model_candidates": model_candidates,
         "overlay": wire.get("overlay", {}),
-        "deployment_generation": deployment.get("metadata", {}).get("generation"),
-        "deployment_observed_generation": deployment.get("status", {}).get("observedGeneration"),
-        "deployment_replicas": deployment.get("status", {}).get("replicas"),
-        "deployment_updated_replicas": deployment.get("status", {}).get("updatedReplicas"),
-        "deployment_ready_replicas": deployment.get("status", {}).get("readyReplicas"),
-        "deployment_available_replicas": deployment.get("status", {}).get("availableReplicas"),
+        "deployment_generation": deployment.get("metadata", {}).get("generation", 0),
+        "deployment_observed_generation": deployment.get("status", {}).get("observedGeneration", 0),
+        "deployment_replicas": deployment.get("status", {}).get("replicas", 0),
+        "deployment_updated_replicas": deployment.get("status", {}).get("updatedReplicas", 0),
+        "deployment_ready_replicas": deployment.get("status", {}).get("readyReplicas", 0),
+        "deployment_available_replicas": deployment.get("status", {}).get("availableReplicas", 0),
         "extproc_config": extproc_config,
         "pods": pods,
         "endpoints": endpoints,
@@ -1894,7 +2005,8 @@ def wait_externalmodel_revision(expected_clusters, label, *, changed_from=None, 
             if api_translation_enabled else
             "max_request_body_bytes" not in snapshot["extproc_config"]
             and "max_response_body_bytes" not in snapshot["extproc_config"]
-            and "allow_unbounded_body: true" in snapshot["extproc_config"]
+            and "\n  max_body_bytes: 10485760\n" in snapshot["extproc_config"]
+            and "allow_unbounded_body: true" not in snapshot["extproc_config"]
             and not translation_stream_filter_present
         )
         if (set(snapshot["demo_model_candidate_clusters"]) == set(expected_clusters)
@@ -3770,6 +3882,165 @@ def capture_externalmodel_auth_model_list_control(auth_file, gateway_pod, label)
     return evidence
 
 
+def qualify_anthropic_json_tools(auth_file, externalmodel_url):
+    tool_request = {
+        "model": "demo", "max_tokens": 32,
+        "messages": [{"role": "user", "content": "externalmodel-anthropic-tools"}],
+        "tools": [{"type": "function", "function": {"name": "lookup", "description": "lookup data",
+                    "parameters": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}}],
+    }
+    rc, status, raw = curl_request("externalmodel-anthropic-json-tools", externalmodel_url, tool_request,
+        auth_file=auth_file, extra_headers=["x-provider-format: openai-chat", "x-api-key: client-spoof"])
+    try:
+        anthro_json = json.loads(raw)
+    except json.JSONDecodeError:
+        anthro_json = {}
+    tool_observation = wait_provider_observation(
+        lambda item: "externalmodel-anthropic-tools" in item.get("message_text", []), "Anthropic tools JSON")
+    choice = anthro_json.get("choices", [{}])[0]
+    tool_call = choice.get("message", {}).get("tool_calls", [{}])[0]
+    record("externalmodel_anthropic_json_tools_usage_and_auth",
+           rc == 0 and status == "200" and choice.get("finish_reason") == "tool_calls"
+           and anthro_json.get("model") == "demo"
+           and choice.get("message", {}).get("content") == "anthropic translated reply"
+           and json.loads(tool_call.get("function", {}).get("arguments", "null")) == {"ok": True}
+           and tool_call.get("function", {}).get("name") == "lookup"
+           and anthro_json.get("usage") == {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+           and tool_observation.get("path") == "/v1/messages"
+           and tool_observation.get("model") == "mock-anthropic-model"
+           and tool_observation.get("tool_names") == ["lookup"]
+           and tool_observation.get("x_api_key_present") is True
+           and tool_observation.get("authorization_present") is False
+           and tool_observation.get("credential_ok") is True
+           and tool_observation.get("sni_ok") is True and tool_observation.get("authority_ok") is True,
+           {"http_status": status, "response_finish_reason": choice.get("finish_reason"),
+            "tool_name": tool_call.get("function", {}).get("name"), "usage": anthro_json.get("usage"),
+            "upstream_path": tool_observation.get("path"), "upstream_model": tool_observation.get("model"),
+            "credential_ok": tool_observation.get("credential_ok"), "sni_ok": tool_observation.get("sni_ok"),
+            "authority_ok": tool_observation.get("authority_ok"), "spoofed_format_header_ignored": True})
+
+
+def qualify_unsupported_translation_inputs(auth_file, externalmodel_url):
+    for case_name, invalid_fields in (
+        ("logprobs", {"logprobs": True}),
+        ("tool-choice-without-tools", {"tool_choice": "required"}),
+    ):
+        diagnostic_id = compact_translation_diagnostic_id(ROUTE_TRACE_PREFIX, "unsupported-" + case_name)
+        rc, invalid_status, invalid_raw = curl_request(
+            "externalmodel-anthropic-invalid-" + case_name, externalmodel_url,
+            {"model": "demo", "max_tokens": 32,
+             "messages": [{"role": "user", "content": "invalid-field"}], **invalid_fields},
+            auth_file=auth_file, extra_headers=[f"x-ipp-diagnostic-id: {diagnostic_id}"])
+        invalid_response = json.loads(invalid_raw)
+        rejected_receipts = [item for item in provider_aware_observations(required=True)
+                             if item.get("diagnostic_id") == diagnostic_id]
+        record("externalmodel_unsupported_" + case_name + "_rejected_before_upstream",
+               rc == 0 and invalid_status == "400" and not rejected_receipts
+               and isinstance(invalid_response.get("error"), dict)
+               and bool(invalid_response["error"].get("message")),
+               {"http_status": invalid_status, "upstream_contact_count": len(rejected_receipts),
+                "structured_error": isinstance(invalid_response.get("error"), dict)})
+        control_id = compact_translation_diagnostic_id(ROUTE_TRACE_PREFIX, "unsupported-control-" + case_name)
+        rc, control_status, control_raw = curl_request(
+            "externalmodel-anthropic-valid-after-" + case_name, externalmodel_url,
+            {"model": "demo", "max_tokens": 32,
+             "messages": [{"role": "user", "content": "valid rejection control"}]},
+            auth_file=auth_file, extra_headers=[f"x-ipp-diagnostic-id: {control_id}"])
+        control_response = json.loads(control_raw)
+        control_receipts = [item for item in provider_aware_observations(required=True)
+                            if item.get("diagnostic_id") == control_id]
+        record("externalmodel_unsupported_" + case_name + "_valid_control",
+               rc == 0 and control_status == "200" and control_response.get("choices", [{}])[0]
+                   .get("message", {}).get("content") == "anthropic translated reply"
+               and len(control_receipts) == 1 and control_receipts[0].get("path") == "/v1/messages",
+               {"http_status": control_status, "upstream_contact_count": len(control_receipts)})
+
+
+def qualify_anthropic_stream_contract(auth_file, externalmodel_url):
+    stream_request = {
+        "model": "demo", "max_tokens": 32, "stream": True,
+        "stream_options": {"include_usage": True},
+        "messages": [{"role": "user", "content": "externalmodel-anthropic-stream-tools"}],
+        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
+    }
+    rc, stream_status, stream_raw, first_ms, total_ms, content_type = progressive_stream_request(
+        "externalmodel-anthropic-sse", externalmodel_url, stream_request,
+        extra_headers=["x-provider-format: openai-chat", "x-api-key: client-spoof"])
+    stream_observation = wait_provider_observation(
+        lambda item: "externalmodel-anthropic-stream-tools" in item.get("message_text", []), "Anthropic SSE")
+    events = sse_events(stream_raw)
+    stream_data = [event["data"] for event in events]
+    serialized = json.dumps(stream_data)
+    record("externalmodel_anthropic_sse_tools_usage_progressive_and_terminated",
+           rc == 0 and stream_status == "200" and content_type.startswith("text/event-stream")
+           and total_ms - first_ms >= 500
+           and any(isinstance(data, dict) and data.get("choices") for data in stream_data)
+           and "anthropic translated stream" in serialized and "lookup" in serialized
+           and any(isinstance(data, dict) and data.get("usage", {}).get("total_tokens") == 10 for data in stream_data)
+           and "[DONE]" in stream_data and stream_observation.get("credential_ok") is True
+           and stream_observation.get("path") == "/v1/messages",
+           {"http_status": stream_status, "content_type": content_type, "events": len(events),
+            "progressive_delivery_ms": round(total_ms - first_ms, 1), "termination": "[DONE]" in stream_data,
+            "upstream_path": stream_observation.get("path"), "credential_ok": stream_observation.get("credential_ok")})
+
+    assert_openai_stream(stream_raw, model="demo", text="anthropic translated stream",
+                         finish_reason="tool_calls",
+                         usage={"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10},
+                         tool={"name": "lookup", "arguments": {"ok": True}})
+    record("externalmodel_anthropic_strict_sse_contract", True, {"model": "demo", "usage_tokens": 10})
+    qualify_stream_failures(externalmodel_url, protocol="openai", provider=True,
+                            auth_file=auth_file, label="externalmodel-anthropic")
+
+
+def qualify_azure_header_contract(auth_file, externalmodel_url, names):
+    # Exercise the controller's Azure api-key override on a run-owned provider.
+    # This qualifies credential/path forwarding, not Azure API-version adaptation.
+    before_azure_refs = json.loads(kubectl(
+        "-n", NAMESPACE, "get", "externalmodel", "demo-model", "-o", "json"
+    ).stdout)["spec"]["externalProviderRefs"]
+    try:
+        kubectl("-n", NAMESPACE, "patch", "externalprovider", names["openai_provider"], "--type=merge",
+                "-p", json.dumps({"spec": {"provider": "azure"}}))
+        azure_ref = {"ref": {"name": names["openai_provider"]}, "apiFormat": "openai-chat",
+                     "targetModel": "mock-azure-model", "weight": 1,
+                     "path": "/openai/deployments/{deployment}/chat/completions",
+                     "config": {"deployment": "mock-azure-model"}}
+        kubectl("-n", NAMESPACE, "patch", "externalmodel", "demo-model", "--type=merge",
+                "-p", json.dumps({"spec": {"externalProviderRefs": [azure_ref]}}))
+        wait_externalmodel_revision({"provider-api-translation-openai"}, "azure-api-key-header")
+        diagnostic_id = compact_translation_diagnostic_id(ROUTE_TRACE_PREFIX, "azure-api-key")
+        rc, azure_status, azure_raw = curl_request(
+            "azure-configured-api-key-header", externalmodel_url,
+            {"model": "demo", "messages": [{"role": "user", "content": "azure header control"}]},
+            auth_file=auth_file, extra_headers=[f"x-ipp-diagnostic-id: {diagnostic_id}",
+                                              "api-key: client-spoof", "x-api-key: client-spoof"])
+        azure_observation = wait_provider_observation(
+            lambda item: item.get("diagnostic_id") == diagnostic_id, "Azure api-key header")
+        azure_response = json.loads(azure_raw)
+        record("azure_configured_api_key_replaces_client_credentials",
+               rc == 0 and azure_status == "200"
+               and azure_observation.get("path") == "/openai/deployments/mock-azure-model/chat/completions"
+               and azure_observation.get("model") == "mock-azure-model"
+               and azure_observation.get("api_key_present") is True
+               and azure_observation.get("x_api_key_present") is False
+               and azure_observation.get("authorization_present") is False
+               and azure_observation.get("credential_ok") is True
+               and azure_observation.get("tls") is True and azure_observation.get("sni_ok") is True
+               and azure_observation.get("authority_ok") is True
+               and azure_response.get("choices", [{}])[0].get("message", {}).get("content") == "translated reply",
+               {"http_status": azure_status, "upstream_path": azure_observation.get("path"),
+                "provider_credential_matched": azure_observation.get("credential_ok"),
+                "credential_value_saved": False})
+    finally:
+        kubectl("-n", NAMESPACE, "patch", "externalprovider", names["openai_provider"], "--type=merge",
+                "-p", json.dumps({"spec": {"provider": "openai"}}))
+        kubectl("-n", NAMESPACE, "patch", "externalmodel", "demo-model", "--type=merge",
+                "-p", json.dumps({"spec": {"externalProviderRefs": before_azure_refs}}))
+        wait_externalmodel_revision(
+            {"provider-" + ref["ref"]["name"] for ref in before_azure_refs if ref.get("weight", 1) > 0},
+            "azure-fixture-restored")
+
+
 def test_externalmodel_provider_aware_translation(auth_file, gateway_auth_context):
     global EXTERNAL_MODEL_ORIGINAL_REFS, EXTERNAL_MODEL_ORIGINAL_OVERLAY, EXTERNAL_MODEL_CHANGED, PROVIDER_CA_FILE
     global PROVIDER_RECORDER_FORWARD, PROVIDER_RECORDER_PORT, PROVIDER_AWARE_CREATED
@@ -3895,6 +4166,20 @@ def test_externalmodel_provider_aware_translation(auth_file, gateway_auth_contex
         {"ref": {"name": names["anthropic_provider"]}, "targetModel": "mock-anthropic-model",
          "apiFormat": "messages", "path": "/v1/messages", "weight": 1},
     ]
+    if RESULT.get("contracts_only"):
+        anthropic_refs = [dict(refs[0], weight=0), dict(refs[1], weight=1)]
+        kubectl("-n", NAMESPACE, "patch", "externalmodel", "demo-model", "--type=merge", "-p",
+                json.dumps({"spec": {"externalProviderRefs": anthropic_refs}}))
+        wait_externalmodel_revision({"provider-api-translation-anthropic"}, "acceptance-contracts")
+        wait_externalmodel_authorino_authconfigs_ready(
+            route_name="external-model-demo-model", path_prefix=f"/{NAMESPACE}/demo")
+        verify_externalmodel_extproc_image()
+        qualify_anthropic_json_tools(auth_file, externalmodel_url)
+        qualify_unsupported_translation_inputs(auth_file, externalmodel_url)
+        qualify_anthropic_stream_contract(auth_file, externalmodel_url)
+        qualify_azure_header_contract(auth_file, externalmodel_url, names)
+        return
+
     EXTERNAL_MODEL_CHANGED = True
     kubectl("-n", NAMESPACE, "patch", "externalmodel", "demo-model", "--type=merge", "-p",
             json.dumps({"spec": {"externalProviderRefs": refs}}))
@@ -4754,10 +5039,10 @@ def test_externalmodel_provider_aware_translation(auth_file, gateway_auth_contex
            and "api_translation_enabled:" not in openai_off_runtime["extproc_config"]
            and "filter: openai_chat_completions_to_anthropic\n" not in openai_off_runtime["extproc_config"]
            and "openai_chat_completions_to_anthropic_stream" not in openai_off_runtime["extproc_config"]
-           and "\n  max_body_bytes:" not in openai_off_runtime["extproc_config"]
+           and "\n  max_body_bytes: 10485760\n" in openai_off_runtime["extproc_config"]
            and "max_request_body_bytes" not in openai_off_runtime["extproc_config"]
            and "max_response_body_bytes" not in openai_off_runtime["extproc_config"]
-           and "allow_unbounded_body: true" in openai_off_runtime["extproc_config"]
+           and "allow_unbounded_body: true" not in openai_off_runtime["extproc_config"]
            and all(not any(field in candidate for field in ("api_format", "path", "target_model"))
                    for candidate in openai_off_runtime["demo_model_candidates"]),
            {"http_status": openai_off_status, "provider_path": openai_off_observation.get("path"),
@@ -4809,38 +5094,7 @@ def test_externalmodel_provider_aware_translation(auth_file, gateway_auth_contex
     wait_externalmodel_revision({"provider-api-translation-anthropic"}, "anthropic-after-openai-cross-path-regressions",
                                 changed_from=openai_regression_runtime["published_digest"])
 
-    tool_request = {
-        "model": "demo", "max_tokens": 32,
-        "messages": [{"role": "user", "content": "externalmodel-anthropic-tools"}],
-        "tools": [{"type": "function", "function": {"name": "lookup", "description": "lookup data",
-                    "parameters": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}}],
-    }
-    rc, status, raw = curl_request("externalmodel-anthropic-json-tools", externalmodel_url, tool_request,
-        auth_file=auth_file, extra_headers=["x-provider-format: openai-chat", "x-api-key: client-spoof"])
-    try:
-        anthro_json = json.loads(raw)
-    except json.JSONDecodeError:
-        anthro_json = {}
-    tool_observation = wait_provider_observation(
-        lambda item: "externalmodel-anthropic-tools" in item.get("message_text", []), "Anthropic tools JSON")
-    choice = anthro_json.get("choices", [{}])[0]
-    tool_call = choice.get("message", {}).get("tool_calls", [{}])[0]
-    record("externalmodel_anthropic_json_tools_usage_and_auth",
-           rc == 0 and status == "200" and choice.get("finish_reason") == "tool_calls"
-           and tool_call.get("function", {}).get("name") == "lookup"
-           and anthro_json.get("usage", {}).get("total_tokens") == 10
-           and tool_observation.get("path") == "/v1/messages"
-           and tool_observation.get("model") == "mock-anthropic-model"
-           and tool_observation.get("tool_names") == ["lookup"]
-           and tool_observation.get("x_api_key_present") is True
-           and tool_observation.get("authorization_present") is False
-           and tool_observation.get("credential_ok") is True
-           and tool_observation.get("sni_ok") is True and tool_observation.get("authority_ok") is True,
-           {"http_status": status, "response_finish_reason": choice.get("finish_reason"),
-            "tool_name": tool_call.get("function", {}).get("name"), "usage": anthro_json.get("usage"),
-            "upstream_path": tool_observation.get("path"), "upstream_model": tool_observation.get("model"),
-            "credential_ok": tool_observation.get("credential_ok"), "sni_ok": tool_observation.get("sni_ok"),
-            "authority_ok": tool_observation.get("authority_ok"), "spoofed_format_header_ignored": True})
+    qualify_anthropic_json_tools(auth_file, externalmodel_url)
 
     split_marker = "externalmodel-anthropic-split-json-response"
     split_request_id = f"{ROUTE_TRACE_PREFIX}split-json-response"
@@ -4997,16 +5251,7 @@ def test_externalmodel_provider_aware_translation(auth_file, gateway_auth_contex
             "upstream_contacted": len(provider_aware_observations()) >= before_error,
             "credential_ok": error_observation.get("credential_ok")})
 
-    upstream_count = len(provider_aware_observations())
-    rc, invalid_status, _ = curl_request("externalmodel-anthropic-invalid-fields", externalmodel_url,
-        {"model": "demo", "max_tokens": 32,
-         "messages": [{"role": "user", "content": "invalid-field"}], "logprobs": True},
-        auth_file=auth_file)
-    time.sleep(0.5)
-    record("externalmodel_unsupported_field_rejected_before_upstream",
-           rc == 0 and invalid_status == "400" and len(provider_aware_observations()) == upstream_count,
-           {"http_status": invalid_status, "upstream_contact_count_before": upstream_count,
-            "upstream_contact_count_after": len(provider_aware_observations())})
+    qualify_unsupported_translation_inputs(auth_file, externalmodel_url)
 
     # A 1.5 MiB OpenAI-compatible request must survive both Envoy's buffered
     # pre-auth phase and the selected-provider Anthropic translator. The
@@ -5261,31 +5506,7 @@ def test_externalmodel_provider_aware_translation(auth_file, gateway_auth_contex
             "runtime_model_header": over_limit_route.get("model_header"),
             "runtime_selected_candidate_header": over_limit_route.get("selected_candidate_header")})
 
-    stream_request = {
-        "model": "demo", "max_tokens": 32, "stream": True,
-        "stream_options": {"include_usage": True},
-        "messages": [{"role": "user", "content": "externalmodel-anthropic-stream-tools"}],
-        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
-    }
-    rc, stream_status, stream_raw, first_ms, total_ms, content_type = progressive_stream_request(
-        "externalmodel-anthropic-sse", externalmodel_url, stream_request,
-        extra_headers=["x-provider-format: openai-chat", "x-api-key: client-spoof"])
-    stream_observation = wait_provider_observation(
-        lambda item: "externalmodel-anthropic-stream-tools" in item.get("message_text", []), "Anthropic SSE")
-    events = sse_events(stream_raw)
-    stream_data = [event["data"] for event in events]
-    serialized = json.dumps(stream_data)
-    record("externalmodel_anthropic_sse_tools_usage_progressive_and_terminated",
-           rc == 0 and stream_status == "200" and content_type.startswith("text/event-stream")
-           and total_ms - first_ms >= 500
-           and any(isinstance(data, dict) and data.get("choices") for data in stream_data)
-           and "anthropic translated stream" in serialized and "lookup" in serialized
-           and any(isinstance(data, dict) and data.get("usage", {}).get("total_tokens") == 10 for data in stream_data)
-           and "[DONE]" in stream_data and stream_observation.get("credential_ok") is True
-           and stream_observation.get("path") == "/v1/messages",
-           {"http_status": stream_status, "content_type": content_type, "events": len(events),
-            "progressive_delivery_ms": round(total_ms - first_ms, 1), "termination": "[DONE]" in stream_data,
-            "upstream_path": stream_observation.get("path"), "credential_ok": stream_observation.get("credential_ok")})
+    qualify_anthropic_stream_contract(auth_file, externalmodel_url)
 
     # The active stream keeps the Anthropic profile while a later request is
     # routed through a reloaded OpenAI-only overlay in the same serving pod.
@@ -5482,14 +5703,15 @@ def test_externalmodel_provider_aware_translation(auth_file, gateway_auth_contex
             json.dumps({"spec": {"externalProviderRefs": anthro_active}}))
     anthro_again = wait_externalmodel_revision({"provider-api-translation-anthropic"}, "cancel-stream-anthropic",
         changed_from=reloaded["published_digest"])
-    cancel_marker = "externalmodel-cancel-anthropic-stream"
+    cancel_marker = "translation-contract-stream-cancel"
+    cancel_id = compact_translation_diagnostic_id(ROUTE_TRACE_PREFIX, "reload-cancel")
     cancel_status, first_event = cancel_stream_request(externalmodel_url,
         {"model": "demo", "max_tokens": 32, "stream": True,
          "messages": [{"role": "user", "content": cancel_marker}]},
-        extra_headers=["x-provider-format: openai-chat"])
-    cancel_drain_seconds = wait_for_cancelled_stream_drain()
+        extra_headers=["x-provider-format: openai-chat", f"x-ipp-diagnostic-id: {cancel_id}"])
+    wait_stream_terminated(cancel_id, "cancelled", provider=True)
     cancel_observation = wait_provider_observation(
-        lambda item: cancel_marker in item.get("message_text", []), "canceled Anthropic SSE")
+        lambda item: item.get("diagnostic_id") == cancel_id, "canceled Anthropic SSE")
     anthro_again_served = wait_externalmodel_revision({"provider-api-translation-anthropic"},
         "cancel-stream-anthropic-after-request", changed_from=reloaded["published_digest"])
     kubectl("-n", NAMESPACE, "patch", "externalmodel", "demo-model", "--type=merge", "-p",
@@ -5506,7 +5728,7 @@ def test_externalmodel_provider_aware_translation(auth_file, gateway_auth_contex
                    for pod in anthro_again_served["pods"] if pod["ready"] and not pod["deleting"]),
            {"canceled_stream_status": cancel_status, "first_event_received": bool(first_event),
             "canceled_stream_provider_path": cancel_observation.get("path"),
-            "canceled_stream_drain_wait_seconds": cancel_drain_seconds,
+            "canceled_stream_backend_state": "cancelled",
             "canceled_stream_revision": anthro_again["published_digest"],
             "next_published_revision": after_cancel["published_digest"]})
     next_marker = "externalmodel-after-cancel-openai"
@@ -5847,6 +6069,9 @@ def test_externalmodel_provider_aware_translation(auth_file, gateway_auth_contex
             "response_bytes": len(next_raw),
             "credential_value_saved": False})
 
+    qualify_azure_header_contract(auth_file, externalmodel_url, names)
+
+
 
 def sanitize_scan():
     patterns = [r"(?i)authorization:\s*bearer\s+[A-Za-z0-9._~-]{12,}",
@@ -5948,9 +6173,12 @@ def cleanup():
             kubectl("-n", NAMESPACE, "patch", "maastenantconfig", "default-tenant", "--type=merge",
                     "-p", json.dumps({"spec": {"apiTranslation": MTC_ORIGINAL}}), check=False)
     restored = not EXTERNAL_MODEL_CHANGED
+    provider_definitions_removed = False
     restoration_target = BASELINE_EXTERNALMODEL_RUNTIME or EXTERNAL_MODEL_ORIGINAL_OVERLAY
     if EXTERNAL_MODEL_CHANGED and restoration_target is not None:
-        for _ in range(120):
+        # Provider withdrawal retains old runtime entries for the 300-second
+        # route timeout plus a drain margin, after old endpoints disappear.
+        for _ in range(480):
             current_model = kubectl("-n", NAMESPACE, "get", "externalmodel", "demo-model", "-o", "json", check=False)
             current_overlay = kubectl("-n", NAMESPACE, "get", "configmap", "routing-overlay", "-o", "json", check=False)
             current_plugins = kubectl("-n", NAMESPACE, "get", "configmap",
@@ -5974,7 +6202,7 @@ def cleanup():
                 )
                 semantic_overlay_restored = overlay_content.get("overlay", {}) == restoration_target.get("overlay", {})
                 filter_config_restored = extproc_config == restoration_target.get("extproc_config", "")
-                if phase == "Ready" and deployment_ready and semantic_overlay_restored and filter_config_restored:
+                if phase == "Ready" and deployment_ready and semantic_overlay_restored:
                     snapshot = externalmodel_runtime_snapshot("restored-baseline")
                     published_digest = snapshot.get("published_digest")
                     serving_revision_converged = bool(snapshot.get("pods")) and all(
@@ -5986,7 +6214,18 @@ def cleanup():
                     ) and bool(snapshot.get("endpoints")) and all(
                         endpoint.get("ready") for endpoint in snapshot["endpoints"]
                     )
-                    if serving_revision_converged:
+                    if (serving_revision_converged and not filter_config_restored
+                            and PROVIDER_AWARE_CREATED and not provider_definitions_removed):
+                        # Unreferenced providers still contribute credential and
+                        # hop entries. Remove their definitions only after the
+                        # original overlay is serving, then wait for its config.
+                        removed = kubectl("-n", NAMESPACE, "delete", "externalprovider",
+                                          "api-translation-openai", "api-translation-anthropic",
+                                          "api-translation-bedrock-mantle", "--ignore-not-found",
+                                          "--wait=false", check=False)
+                        provider_definitions_removed = removed.returncode == 0
+                        continue
+                    if serving_revision_converged and filter_config_restored:
                         restored = True
                         save_json(EVIDENCE / "externalmodel-restored-runtime.json", {
                             "model_uid": model_obj.get("metadata", {}).get("uid"),
@@ -6120,7 +6359,15 @@ def main():
                         help="use run-owned route AuthPolicies that validate the MaaS key directly; diagnostic only, not final Gateway auth qualification")
     parser.add_argument("--diagnostic-bypass-auth", action="store_true",
                         help="temporarily bypass only the test ExternalModel route; diagnostic only, never normal-auth qualification")
+    parser.add_argument("--keep-going", action="store_true",
+                        help="retain failed recorded assertions and continue; infrastructure errors still stop the run")
+    parser.add_argument("--contracts-only", action="store_true",
+                        help="run the RHAIGW-663 ExternalModel contracts using the normal fixture and auth setup")
     args = parser.parse_args()
+    if args.contracts_only and args.scope != "externalmodel":
+        parser.error("--contracts-only requires --scope externalmodel")
+    RESULT["contracts_only"] = args.contracts_only
+    RESULT["keep_going"] = args.keep_going
     if args.diagnostic_route_auth and args.diagnostic_bypass_auth:
         parser.error("choose one diagnostic auth mode")
     if args.diagnostic_bypass_auth and args.scope != "externalmodel":
@@ -6254,6 +6501,7 @@ def main():
             container["runtime_image_reference"] = cri_reference
             container["runtime_imageID"] = runtime_status.get("id")
             container["repoTags"] = runtime_status.get("repoTags", [])
+            container["repoDigests"] = runtime_status.get("repoDigests", [])
             container["requested_tag_present"] = cri_reference in container["repoTags"]
     recorder_identity = {
         "requested_image": IMAGE,
@@ -6273,8 +6521,7 @@ def main():
                 and container.get("requested_tag_present") is True
                 and str(container.get("runtime_imageID", "")).removeprefix("containerd://")
                 == str(recorder_identity.get("local_image_config_id", "")).removeprefix("containerd://")
-                and str(container.get("runtime_imageID", "")).removeprefix("containerd://")
-                == str(container.get("pod_imageID", "")).removeprefix("containerd://")
+                and pod_runtime_identity_matches(container)
                 and container.get("ready") is True
                 for pod in recorder_images for container in pod.get("containers", []))
     )
@@ -6947,13 +7194,13 @@ def main():
     save_json(EVIDENCE / "feature-off-response.json", json.loads(off_raw) if off_raw else {})
     record("feature_off_passthrough", rc == 0 and off_status == "200"
            and off_observed.get("path") == "/v1/messages"
-           and off_observed.get("authorization_present") is True
-           and off_observed.get("authorization_scheme") == "Bearer"
+           and off_observed.get("authorization_present") is False
+           and off_observed.get("authorization_scheme") is None
            and off_observed.get("x_api_key_present") is False
            and off_observed.get("model") == "demo",
            {"http_status": off_status, "upstream_path": off_observed.get("path"),
             "model": off_observed.get("model"),
-            "authorization_forwarded": off_observed.get("authorization_present"),
+            "caller_authorization_stripped": off_observed.get("authorization_present") is False,
             "authorization_scheme": off_observed.get("authorization_scheme"),
             "x_api_key_absent": off_observed.get("x_api_key_present") is False,
             "body_marker_preserved": off_marker in off_observed.get("message_text", [])})
@@ -6981,10 +7228,11 @@ def main():
     extproc_on, pods_on = wait_shared_runtime_convergence("feature-on")
     names = ["anthropic_messages_request", "anthropic_messages_to_chat_completions",
              "anthropic_messages_to_chat_completions_stream", "headers", "path_rewrite"]
-    positions = [extproc_on.find(name) for name in names]
-    record("feature_on_filter_order_and_rollout", all(p >= 0 for p in positions) and positions == sorted(positions)
+    rendered_filters = re.findall(r"^\s*-\s+filter:\s*(\S+)", extproc_on, re.MULTILINE)
+    translation_ordered = rendered_filters[-len(names):] == names
+    record("feature_on_filter_order_and_rollout", translation_ordered
            and bool(pods_on) and all(p["ready"] and p["mounted_config"] == extproc_on for p in pods_on),
-           {"filters": names, "ordered": positions == sorted(positions),
+           {"filters": rendered_filters, "ordered": translation_ordered,
             "ready_pods": [p["name"] for p in pods_on if p["ready"]],
             "mounted_matches_published": all(p["mounted_config"] == extproc_on for p in pods_on)})
     capture_envoy("feature-on")
@@ -7013,6 +7261,10 @@ def main():
             "client_x_api_key_removed": on_observed.get("x_api_key_present") is False,
             "upstream_authorization_absent": on_observed.get("authorization_present") is False})
     record("feature_on_json_response_translation", translated.get("type") == "message"
+           and translated.get("model") == "demo" and translated.get("role") == "assistant"
+           and translated.get("stop_reason") == "end_turn"
+           and translated.get("usage", {}).get("input_tokens") == 1
+           and translated.get("usage", {}).get("output_tokens") == 2
            and any(block.get("text") == "translated reply" for block in translated.get("content", [])
                    if isinstance(block, dict)),
            {"downstream_type": translated.get("type"), "content": translated.get("content"),
@@ -7044,6 +7296,12 @@ def main():
             "total_response_ms": round(stream_total_ms, 1),
             "progressive_delivery_gap_ms": round(stream_total_ms - stream_first_ms, 1)})
 
+    assert_anthropic_stream(stream_raw, model="demo", text="translated stream reply",
+                            stop_reason="end_turn", usage={"input_tokens": 1, "output_tokens": 2})
+    record("shared_anthropic_strict_sse_contract", True, {"model": "demo", "usage_tokens": 3})
+    qualify_stream_failures(f"http://127.0.0.1:{GATEWAY_PORT}/v1/messages",
+                            protocol="anthropic", provider=False, auth_file=auth_cfg, label="shared-anthropic")
+
     # Annotation-only response_body_mode flips must reconcile (predicate), and
     # NONE must stay rejected while apiTranslation is enabled.
     qualify_shared_extproc_response_body_mode_overrides()
@@ -7061,18 +7319,23 @@ def main():
     record("unrelated_openai_sse_passthrough", rc == 0 and openai_status == "200"
            and openai_observed.get("path") == "/v1/chat/completions"
            and openai_observed.get("stream") is True
-           and openai_observed.get("x_api_key_present") is True
+           and openai_observed.get("x_api_key_present") is False
            and any(isinstance(d, dict) and "choices" in d for d in openai_data)
            and "[DONE]" in openai_data
            and openai_content_type.startswith("text/event-stream")
            and openai_total_ms - openai_first_ms >= 500,
            {"http_status": openai_status, "upstream_path": openai_observed.get("path"),
             "upstream_stream": openai_observed.get("stream"), "openai_sse_events": len(openai_events),
-            "x_api_key_preserved_on_openai_route": openai_observed.get("x_api_key_present"),
+            "caller_x_api_key_stripped": openai_observed.get("x_api_key_present") is False,
             "termination": "[DONE]" in openai_data, "content_type": openai_content_type,
             "first_event_latency_ms": round(openai_first_ms, 1),
             "total_response_ms": round(openai_total_ms, 1),
             "progressive_delivery_gap_ms": round(openai_total_ms - openai_first_ms, 1)})
+
+    assert_openai_stream(openai_raw, model="demo", text="translated stream reply", finish_reason="stop")
+    record("shared_openai_strict_sse_contract", True, {"model": "demo"})
+    qualify_stream_failures(f"http://127.0.0.1:{GATEWAY_PORT}/v1/chat/completions",
+                            protocol="openai", provider=False, auth_file=auth_cfg, label="shared-openai")
 
     if args.scope != "shared":
         prepare_extproc_body_limit_metrics()

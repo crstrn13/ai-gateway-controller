@@ -25,6 +25,100 @@ from api_translation_contract import (
 
 
 class TranslationRuntimeContractTest(unittest.TestCase):
+    def test_externalmodel_snapshot_waits_for_replaced_deployment(self):
+        source = pathlib.Path(__file__).with_name("e2e-api-translation.py")
+        tree = ast.parse(source.read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "externalmodel_runtime_snapshot")
+        calls = []
+        def kubectl(*args, **kwargs):
+            calls.append(args)
+            if "deployment" in args:
+                self.assertIn("--ignore-not-found", args)
+                return SimpleNamespace(stdout="", returncode=0)
+            self.assertNotIn("pods", args)
+            return SimpleNamespace(stdout=json.dumps({"data": {}, "items": []}), returncode=0)
+        namespace = {"kubectl": kubectl, "json": json, "NAMESPACE": "models-as-a-service",
+                     "EVIDENCE": pathlib.Path("/unused"), "save_json": lambda *args: None}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
+        snapshot = namespace["externalmodel_runtime_snapshot"]("replacement")
+        self.assertEqual(snapshot["pods"], [])
+        self.assertEqual(snapshot["deployment_generation"], 0)
+        self.assertEqual(snapshot["deployment_observed_generation"], 0)
+        self.assertEqual(snapshot["deployment_replicas"], 0)
+
+    def test_keep_going_retains_recorded_failure(self):
+        source = pathlib.Path(__file__).with_name("e2e-api-translation.py")
+        tree = ast.parse(source.read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "record")
+        for keep_going in (False, True):
+            with self.subTest(keep_going=keep_going):
+                result = {"assertions": [], "keep_going": keep_going}
+                namespace = {"RESULT": result, "RESULTS": None, "save_json": lambda *args: None,
+                             "print": lambda *args: None}
+                exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
+                if keep_going:
+                    namespace["record"]("failure", False, {})
+                else:
+                    with self.assertRaises(RuntimeError):
+                        namespace["record"]("failure", False, {})
+                self.assertEqual(result["assertions"][0]["result"], "FAIL")
+
+    def test_stream_failure_runs_recovery_and_later_cases_after_client_failure(self):
+        source = pathlib.Path(__file__).with_name("e2e-api-translation.py")
+        tree = ast.parse(source.read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "qualify_stream_failures")
+        records, controls = [], []
+        def record(name, passed, details, *, abort_on_failure=True):
+            records.append((name, passed))
+            if not passed and abort_on_failure:
+                raise RuntimeError(name)
+        def assert_failed_stream(raw, **kwargs):
+            if kwargs["expect_error"]:
+                raise AssertionError("missing protocol error event")
+            return {}
+        def curl_request(name, url, body, **kwargs):
+            controls.append(name)
+            return 0, "200", json.dumps({"model": "demo", "choices": [
+                {"message": {"content": "translated reply"}}]})
+        receipts = [{"diagnostic_id": f"shared-stream-{mode}{suffix}",
+                     "path": "/v1/chat/completions", "model": "demo"}
+                    for mode in ("error", "truncate", "cancel") for suffix in ("", "-control")]
+        namespace = {"json": json, "EVIDENCE": pathlib.Path("/unused"), "ROUTE_TRACE_PREFIX": "",
+                     "observations": lambda **kwargs: receipts, "provider_aware_observations": None,
+                     "compact_translation_diagnostic_id": lambda prefix, name: name,
+                     "progressive_stream_request": lambda *args, **kwargs: (0, "200", b"", 0, 0, "text/event-stream"),
+                     "cancel_stream_request": lambda *args, **kwargs: ("200", b"data: {}\n\n"),
+                     "strict_sse_events": lambda raw: [], "assert_failed_stream": assert_failed_stream,
+                     "wait_stream_terminated": lambda *args, **kwargs: None,
+                     "curl_request": curl_request, "save_json": lambda *args: None,
+                     "redact_text": lambda text: text, "record": record}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
+        namespace["qualify_stream_failures"]("http://unused", protocol="openai", provider=False,
+                                             auth_file=None, label="shared")
+        self.assertIn(("shared-stream-error-client-contract", False), records)
+        self.assertEqual(len(controls), 3)
+        self.assertIn(("shared-stream-cancel-control-recovers", True), records)
+
+    def test_pod_image_identity_accepts_only_correlated_runtime_digest(self):
+        source = pathlib.Path(__file__).with_name("e2e-api-translation.py")
+        tree = ast.parse(source.read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "pod_runtime_identity_matches")
+        namespace = {}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
+        for pod_id, expected in (("containerd://sha256:config", True),
+                                 ("docker.io/library/import@sha256:manifest", True),
+                                 ("docker-pullable://repo/image@sha256:manifest", True),
+                                 ("repo/image@sha256:other", False),
+                                 ("containerd://sha256:other", False)):
+            with self.subTest(pod_id=pod_id):
+                identity = {"runtime_imageID": "sha256:config", "pod_imageID": pod_id,
+                            "repoDigests": ["repo/image@sha256:manifest"]}
+                self.assertEqual(namespace["pod_runtime_identity_matches"](identity), expected)
+
     def test_diagnostic_auth_policy_cleanup_matches_route_names(self):
         source = pathlib.Path(__file__).with_name("e2e-api-translation.py")
         tree = ast.parse(source.read_text())
@@ -347,6 +441,283 @@ other_metric 99
         self.assertIn("authorization", event["structured_field_names"])
         self.assertNotIn("sk-oai-do-not-save", repr(event))
         self.assertNotIn("never-save", repr(event))
+
+
+class StrictStreamingContractTest(unittest.TestCase):
+    @staticmethod
+    def openai_events():
+        def chunk(delta, reason=None):
+            return {"id": "chat-1", "object": "chat.completion.chunk", "model": "demo",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+        return [chunk({"role": "assistant"}), chunk({"content": "hello "}), chunk({"content": "world"}),
+                chunk({}, "stop"),
+                {"id": "chat-1", "object": "chat.completion.chunk", "model": "demo", "choices": [],
+                 "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}}, "[DONE]"]
+
+    @staticmethod
+    def anthropic_events():
+        return [
+            {"type": "message_start", "message": {"id": "msg-1", "type": "message", "role": "assistant",
+             "model": "demo", "usage": {"input_tokens": 7, "output_tokens": 0}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hello world"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3}},
+            {"type": "message_stop"},
+        ]
+
+    @staticmethod
+    def wire(events, anthropic=False):
+        return "".join((f"event: {event['type']}\n" if anthropic else "")
+                       + "data: " + (event if event == "[DONE]" else json.dumps(event)) + "\n\n"
+                       for event in events).encode()
+
+    def check_openai(self, events, **kwargs):
+        from api_translation_contract import assert_openai_stream
+        return assert_openai_stream(self.wire(events), model="demo", text="hello world", finish_reason="stop",
+                                    usage={"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}, **kwargs)
+
+    def check_anthropic(self, events):
+        from api_translation_contract import assert_anthropic_stream
+        return assert_anthropic_stream(self.wire(events, anthropic=True), model="demo", text="hello world",
+                                       stop_reason="end_turn", usage={"input_tokens": 7, "output_tokens": 3})
+
+    def test_openai_text_usage_and_completion(self):
+        self.check_openai(self.openai_events())
+
+    def test_anthropic_text_usage_and_completion(self):
+        self.check_anthropic(self.anthropic_events())
+
+    def test_openai_rejects_missing_duplicate_or_early_terminal(self):
+        events = self.openai_events()
+        for broken in (events[:-1], events + ["[DONE]"], ["[DONE]"] + events, events[:3] + ["[DONE]"]):
+            with self.subTest(broken=broken), self.assertRaises(AssertionError):
+                self.check_openai(broken)
+
+    def test_openai_rejects_wrong_model_content_usage_or_finish_reason(self):
+        for kind in ("model", "content", "usage", "finish_reason", "index", "id"):
+            events = self.openai_events()
+            if kind in {"model", "id"}:
+                events[1][kind] = "wrong"
+            elif kind == "content":
+                events[1]["choices"][0]["delta"]["content"] = "wrong"
+            elif kind == "usage":
+                events[-2]["usage"]["total_tokens"] = 999
+            else:
+                events[-3]["choices"][0][kind] = "wrong"
+            with self.subTest(kind=kind), self.assertRaises(AssertionError):
+                self.check_openai(events)
+
+    def test_openai_rejects_content_before_role_or_after_finish(self):
+        events = self.openai_events()
+        for broken in (events[1:], events[:4] + [events[1]] + events[4:]):
+            with self.subTest(broken=broken), self.assertRaises(AssertionError):
+                self.check_openai(broken)
+
+    def test_fragmented_tool_arguments_are_reconstructed_and_validated(self):
+        events = self.openai_events()
+        events.insert(3, {"id": "chat-1", "object": "chat.completion.chunk", "model": "demo", "choices": [
+            {"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call-1", "type": "function",
+             "function": {"name": "lookup", "arguments": '{"ok":'}}]}, "finish_reason": None}]})
+        events.insert(4, {"id": "chat-1", "object": "chat.completion.chunk", "model": "demo", "choices": [
+            {"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "true}"}}]},
+             "finish_reason": None}]})
+        self.check_openai(events, tool={"name": "lookup", "arguments": {"ok": True}})
+        with self.assertRaises(AssertionError):
+            self.check_openai(events, tool={"name": "lookup", "arguments": {"ok": False}})
+        events[4]["choices"][0]["delta"]["tool_calls"][0]["index"] = 2
+        with self.assertRaises(AssertionError):
+            self.check_openai(events, tool={"name": "lookup", "arguments": {"ok": True}})
+
+    def test_anthropic_rejects_open_or_unknown_blocks_and_duplicate_terminal(self):
+        events = self.anthropic_events()
+        for broken in (events[:3] + events[4:], events[:1] + events[2:], events + [events[-1]], events[:-1]):
+            with self.subTest(broken=broken), self.assertRaises(AssertionError):
+                self.check_anthropic(broken)
+
+    def test_anthropic_rejects_wrong_usage_stop_reason_and_event_type(self):
+        for field in ("usage", "stop_reason", "type", "index"):
+            events = self.anthropic_events()
+            if field == "usage":
+                events[-2]["usage"]["output_tokens"] = 999
+            elif field == "stop_reason":
+                events[-2]["delta"]["stop_reason"] = "max_tokens"
+            elif field == "index":
+                events[2]["index"] = 1
+            else:
+                events[2]["type"] = "unknown"
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                self.check_anthropic(events)
+
+    def test_optional_usage_details_do_not_change_token_count_assertions(self):
+        events = self.openai_events()
+        events[-2]["usage"]["prompt_tokens_details"] = {"cached_tokens": 0}
+        self.check_openai(events)
+        events = self.anthropic_events()
+        events[0]["message"]["usage"]["cache_read_input_tokens"] = None
+        self.check_anthropic(events)
+
+    def test_optional_heartbeats_do_not_change_message_order(self):
+        events = self.anthropic_events()
+        self.check_anthropic([{"type": "ping"}] + events + [{"type": "ping"}])
+
+    def test_parser_accepts_comments_crlf_and_multiline_data(self):
+        from api_translation_contract import strict_sse_events
+        raw = b': heartbeat\r\nevent: ping\r\ndata: {"type":\r\ndata: "ping"}\r\n\r\n'
+        self.assertEqual(strict_sse_events(raw), [{"event": "ping", "data": {"type": "ping"}}])
+
+    def test_parser_rejects_malformed_json_utf8_and_partial_frames(self):
+        from api_translation_contract import strict_sse_events
+        for raw in (b'data: {broken}\n\n', b'data: {}\n', b'data: []\n\n', b'data: "[DONE]"\n\n'):
+            with self.subTest(raw=raw), self.assertRaises(AssertionError):
+                strict_sse_events(raw)
+        with self.assertRaises(UnicodeDecodeError):
+            strict_sse_events(b'data: {"text":"\xff"}\n\n')
+
+
+class FailedStreamingContractTest(unittest.TestCase):
+    def test_partial_openai_stream_requires_error_or_missing_terminal(self):
+        from api_translation_contract import assert_failed_stream
+        chunks = [
+            {"choices": [{"delta": {"content": "partial "}, "finish_reason": None}]},
+            {"choices": [{"delta": {"content": "reply"}, "finish_reason": None}]},
+        ]
+        wire = StrictStreamingContractTest.wire
+        self.assertFalse(assert_failed_stream(wire(chunks), protocol="openai", expect_error=False)["terminal"])
+        with self.assertRaises(AssertionError):
+            assert_failed_stream(wire(chunks), protocol="openai", expect_error=True)
+        error_chunks = chunks + [{"error": {"message": "synthetic failure"}}, "[DONE]"]
+        self.assertTrue(assert_failed_stream(wire(error_chunks), protocol="openai", expect_error=True)["error_event"])
+        for successful in (chunks + ["[DONE]"], chunks + [{"choices": [{"delta": {}, "finish_reason": "stop"}]}]):
+            with self.assertRaises(AssertionError):
+                assert_failed_stream(wire(successful), protocol="openai", expect_error=False)
+        with self.assertRaises(AssertionError):
+            assert_failed_stream(wire([{"error": {"message": "failed before output"}}]),
+                                 protocol="openai", expect_error=True)
+
+    def test_anthropic_error_after_partial_content_is_not_success(self):
+        from api_translation_contract import assert_failed_stream
+        events = [{"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "partial reply"}},
+                  {"type": "error", "error": {"type": "overloaded_error"}}]
+        raw = StrictStreamingContractTest.wire(events, anthropic=True)
+        self.assertTrue(assert_failed_stream(raw, protocol="anthropic", expect_error=True)["error_event"])
+        events.append({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})
+        with self.assertRaises(AssertionError):
+            assert_failed_stream(StrictStreamingContractTest.wire(events, anthropic=True),
+                                 protocol="anthropic", expect_error=True)
+
+    def test_unavailable_observations_cannot_prove_request_was_rejected(self):
+        import urllib.error
+        source = pathlib.Path(__file__).with_name("e2e-api-translation.py")
+        functions = [node for node in ast.parse(source.read_text()).body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"observations", "provider_aware_observations"}]
+        def unavailable(*_args, **_kwargs):
+            raise urllib.error.URLError("test endpoint unavailable")
+        namespace = {
+            "RECORDER_PORT": 1234, "PROVIDER_RECORDER_PORT": 2345, "PROVIDER_CA_FILE": "synthetic-ca.crt",
+            "urllib": SimpleNamespace(request=SimpleNamespace(urlopen=unavailable), error=urllib.error),
+            "run": lambda *_args, **_kwargs: SimpleNamespace(returncode=1),
+        }
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
+        for name in ("observations", "provider_aware_observations"):
+            with self.subTest(name=name):
+                self.assertEqual(namespace[name](), [])
+                with self.assertRaises((RuntimeError, urllib.error.URLError)):
+                    namespace[name](required=True)
+
+    def test_cancellation_wait_rejects_natural_completion_and_deadline(self):
+        source = pathlib.Path(__file__).with_name("e2e-api-translation.py")
+        tree = ast.parse(source.read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "wait_stream_terminated")
+        for actual, expected_pass in (("cancelled", True), ("completed", False), ("deadline", False)):
+            with self.subTest(actual=actual):
+                records = []
+                namespace = {
+                    "time": SimpleNamespace(monotonic=lambda: 0),
+                    "backend_stream_lifecycle": lambda *args, **kwargs: {
+                        "diagnostic_id": "request-a", "active": False, "state": actual},
+                    "record": lambda name, passed, details: records.append(passed),
+                }
+                exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
+                namespace["wait_stream_terminated"]("request-a", "cancelled", provider=True)
+                self.assertEqual(records, [expected_pass])
+
+
+class StreamingHTTPClientTest(unittest.TestCase):
+    def setUp(self):
+        import http.client
+        import http.server
+        import tempfile
+        import threading
+        import time
+        import urllib.parse
+
+        self.disconnected = threading.Event()
+        disconnected = self.disconnected
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                frame = b'data: {"partial":true}\n\n'
+                self.wfile.write(f"{len(frame):x}\r\n".encode() + frame + b"\r\n")
+                self.wfile.flush()
+                if self.path == "/cancel":
+                    self.connection.settimeout(3)
+                    if self.rfile.read(1) == b"":
+                        disconnected.set()
+                self.close_connection = True
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.evidence = {}
+        self.namespace = {
+            "http": http, "urllib": urllib, "json": json, "time": time,
+            "KEY_VALUE": "synthetic-client-key", "GATEWAY_AUTHORITY": None,
+            "GATEWAY_PORT": None, "RESULT": {"requests": []},
+            "RESULTS": pathlib.Path(temp.name) / "results.json", "EVIDENCE": pathlib.Path(temp.name),
+            "save_json": lambda path, value: self.evidence.update({path.name: value}),
+            "redact_text": lambda text: text,
+        }
+        source = pathlib.Path(__file__).with_name("e2e-api-translation.py")
+        functions = [node for node in ast.parse(source.read_text()).body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"progressive_stream_request", "cancel_stream_request"}]
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), self.namespace)
+        self.base_url = f"http://127.0.0.1:{server.server_port}"
+
+    def test_truncation_is_evidence_only_for_explicit_failure_probes(self):
+        import http.client
+        request = self.namespace["progressive_stream_request"]
+        with self.assertRaises(http.client.IncompleteRead):
+            request("normal", self.base_url + "/truncate", {})
+        result = request("failure", self.base_url + "/truncate", {}, allow_incomplete=True)
+        self.assertEqual(result[1], "200")
+        self.assertIn(b'"partial":true', result[2])
+        self.assertEqual(self.evidence["failure-progressive-response.json"]["transport_error"], "IncompleteRead")
+
+    def test_cancellation_really_closes_the_socket_after_first_event(self):
+        callback = []
+        status, first_event = self.namespace["cancel_stream_request"](
+            self.base_url + "/cancel", {}, on_first_event=lambda: callback.append(True))
+        self.assertEqual(status, "200")
+        self.assertTrue(first_event.endswith(b"\n\n"))
+        self.assertEqual(callback, [True])
+        self.assertTrue(self.disconnected.wait(2), "client left its streaming socket open")
 
 
 if __name__ == "__main__":

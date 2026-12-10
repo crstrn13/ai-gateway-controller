@@ -14,6 +14,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -45,6 +46,7 @@ type recordedRequest struct {
 	MessageText          []string `json:"message_text,omitempty"`
 	ToolNames            []string `json:"tool_names,omitempty"`
 	XAPIKeyPresent       bool     `json:"x_api_key_present"`
+	APIKeyPresent        bool     `json:"api_key_present"`
 	AuthorizationPresent bool     `json:"authorization_present"`
 	AuthorizationScheme  string   `json:"authorization_scheme,omitempty"`
 	CredentialOK         bool     `json:"credential_ok"`
@@ -88,10 +90,11 @@ type openAIResponseUsage struct {
 }
 
 type openAIStreamEvent struct {
-	ID      string             `json:"id"`
-	Object  string             `json:"object"`
-	Model   string             `json:"model"`
-	Choices []openAIStreamItem `json:"choices"`
+	ID      string               `json:"id"`
+	Object  string               `json:"object"`
+	Model   string               `json:"model"`
+	Choices []openAIStreamItem   `json:"choices"`
+	Usage   *openAIResponseUsage `json:"usage,omitempty"`
 }
 
 type openAIStreamItem struct {
@@ -132,6 +135,59 @@ type serverSentEvent struct {
 	value any
 }
 
+// Request lifecycle evidence is separate from receipts so existing receipt counts
+// still count inference calls, rather than observation updates.
+type streamLifecycle struct {
+	DiagnosticID string `json:"diagnostic_id"`
+	State        string `json:"state"`
+	Active       bool   `json:"active"`
+	ActiveCalls  int    `json:"active_calls"`
+}
+
+var streamLifecycles = struct {
+	sync.Mutex
+	items map[string]streamLifecycle
+}{items: make(map[string]streamLifecycle)}
+
+func setStreamLifecycle(id, state string, active bool) {
+	streamLifecycles.Lock()
+	defer streamLifecycles.Unlock()
+	// Retain a bounded history without evicting active requests.
+	if len(streamLifecycles.items) >= 256 {
+		for key, item := range streamLifecycles.items {
+			if !item.Active {
+				delete(streamLifecycles.items, key)
+				break
+			}
+		}
+	}
+	streamLifecycles.items[id] = streamLifecycle{DiagnosticID: id, State: state, Active: active}
+}
+
+func handleStreamLifecycle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	id := safeRoutingDiagnostic(r.URL.Query().Get("id"))
+	streamLifecycles.Lock()
+	item, found := streamLifecycles.items[id]
+	for _, current := range streamLifecycles.items {
+		if current.Active {
+			item.ActiveCalls++
+		}
+	}
+	streamLifecycles.Unlock()
+	if !found || id == "" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(item); err != nil {
+		log.Printf("failed to write stream lifecycle: %v", err)
+	}
+}
+
 func required(name string) string {
 	value := os.Getenv(name)
 	if value == "" {
@@ -148,9 +204,11 @@ func main() {
 	})
 	if config.recordObservations {
 		mux.HandleFunc("/__test/observations", handleObservations)
+		mux.HandleFunc("/__test/stream-lifecycle", handleStreamLifecycle)
 	}
 	mux.HandleFunc("/v1/chat/completions", config.handleInference)
 	mux.HandleFunc("/v1/messages", config.handleInference)
+	mux.HandleFunc("/openai/deployments/mock-azure-model/chat/completions", config.handleInference)
 
 	listenAddress := os.Getenv("LISTEN_ADDR")
 	if listenAddress == "" {
@@ -299,6 +357,9 @@ func (config recorderConfig) handleInference(w http.ResponseWriter, r *http.Requ
 		writeProofResponse(w, response{Provider: config.provider, TLS: r.TLS != nil, SNI: sniOK, Authority: authorityOK, Credential: credentialOK})
 		return
 	}
+	if config.recordObservations && writeStreamFailureFixture(w, r, requestBody) {
+		return
+	}
 	if config.responseMode == "provider-aware" {
 		config.writeProviderAwareResponse(w, r, requestBody)
 		return
@@ -315,6 +376,9 @@ func (config recorderConfig) handleInference(w http.ResponseWriter, r *http.Requ
 func (config recorderConfig) validCredential(r *http.Request, requestBody map[string]any) bool {
 	if !config.credentialRequired {
 		return true
+	}
+	if config.responseMode == "provider-aware" && r.URL.Path == "/openai/deployments/mock-azure-model/chat/completions" {
+		return constantTimeEqual(r.Header.Get("Api-Key"), config.openAICredential)
 	}
 	const bearerPrefix = "Bearer "
 	authorization := r.Header.Get("Authorization")
@@ -419,6 +483,112 @@ func writeProviderError(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusTooManyRequests)
 	_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"synthetic provider limit"}}`)
+}
+
+// Failure modes are opt-in synthetic prompts, enabled only on the observable test
+// backend. Cancellation waits for disconnect instead of finishing naturally.
+func writeStreamFailureFixture(w http.ResponseWriter, r *http.Request, body map[string]any) bool {
+	stream, _ := body["stream"].(bool)
+	mode := ""
+	for _, candidate := range []string{"error", "truncate", "cancel"} {
+		if hasMessageMarker(body, "translation-contract-stream-"+candidate) {
+			mode = candidate
+		}
+	}
+	if !stream || mode == "" {
+		return false
+	}
+	id := safeRoutingDiagnostic(r.Header.Get("X-Ipp-Diagnostic-Id"))
+	if id == "" {
+		http.Error(w, "failure fixture requires a diagnostic id", http.StatusBadRequest)
+		return true
+	}
+	setStreamLifecycle(id, "started", true)
+	state := "completed"
+	defer func() { setStreamLifecycle(id, state, false) }()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	model, _ := body["model"].(string)
+	anthropic := r.URL.Path == "/v1/messages"
+	var events []serverSentEvent
+	if anthropic {
+		events = []serverSentEvent{
+			{name: "message_start", value: map[string]any{
+				"type": "message_start", "message": map[string]any{
+					"id": "msg-fault", "type": "message", "role": "assistant", "model": model,
+					"content": []any{}, "usage": map[string]int{"input_tokens": 7, "output_tokens": 0},
+				},
+			}},
+			{name: "content_block_start", value: map[string]any{
+				"type": "content_block_start", "index": 0, "content_block": map[string]string{"type": "text", "text": ""},
+			}},
+			{name: "content_block_delta", value: map[string]any{
+				"type": "content_block_delta", "index": 0, "delta": map[string]string{"type": "text_delta", "text": "partial reply"},
+			}},
+		}
+	} else {
+		for _, delta := range []openAIStreamDelta{{Role: "assistant"}, {Content: "partial reply"}} {
+			events = append(events, serverSentEvent{value: openAIStreamEvent{
+				ID: "chatcmpl-fault", Object: "chat.completion.chunk", Model: model,
+				Choices: []openAIStreamItem{{Index: 0, Delta: delta}},
+			}})
+		}
+	}
+	for _, event := range events {
+		data, err := json.Marshal(event.value)
+		if err != nil {
+			state = "encode_error"
+			return true
+		}
+		if event.name != "" {
+			if _, err := fmt.Fprintf(w, "event: %s\n", event.name); err != nil {
+				state = "write_error"
+				return true
+			}
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+			state = "write_error"
+			return true
+		}
+	}
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		state = "write_error"
+		return true
+	}
+	switch mode {
+	case "cancel":
+		timer := time.NewTimer(20 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-r.Context().Done():
+			state = "cancelled"
+		case <-timer.C:
+			state = "deadline"
+		}
+	case "truncate":
+		// Separate partial output from the reset so a proxy can forward the
+		// flushed frames before observing the abrupt upstream termination.
+		timer := time.NewTimer(500 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-r.Context().Done():
+			state = "cancelled"
+			return true
+		case <-timer.C:
+		}
+		state = "truncated"
+		// Abort the HTTP body without a normal SSE terminal or HTTP chunk terminator.
+		panic(http.ErrAbortHandler)
+	case "error":
+		state = "error"
+		payload := `{"type":"error","error":{"type":"overloaded_error","message":"synthetic stream failure"}}`
+		if anthropic {
+			_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", payload)
+		} else {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+		}
+	}
+	return true
 }
 
 func writeAnthropicResponse(w http.ResponseWriter, requestBody map[string]any, streamEventDelay time.Duration) {
@@ -554,6 +724,9 @@ func writeAnthropicStream(w http.ResponseWriter, requestBody map[string]any, str
 			},
 		},
 	}
+	events = append(events, serverSentEvent{name: "content_block_stop", value: map[string]any{
+		"type": "content_block_stop", "index": 0,
+	}})
 	if toolName != "" {
 		stopReason = "tool_use"
 		events = append(events,
@@ -570,9 +743,19 @@ func writeAnthropicStream(w http.ResponseWriter, requestBody map[string]any, str
 				name: "content_block_delta",
 				value: map[string]any{
 					"type": "content_block_delta", "index": 1,
-					"delta": map[string]any{"type": "input_json_delta", "partial_json": `{"ok":true}`},
+					"delta": map[string]any{"type": "input_json_delta", "partial_json": `{"ok":`},
 				},
 			},
+			serverSentEvent{
+				name: "content_block_delta",
+				value: map[string]any{
+					"type": "content_block_delta", "index": 1,
+					"delta": map[string]any{"type": "input_json_delta", "partial_json": `true}`},
+				},
+			},
+			serverSentEvent{name: "content_block_stop", value: map[string]any{
+				"type": "content_block_stop", "index": 1,
+			}},
 		)
 	}
 	events = append(events,
@@ -619,6 +802,7 @@ func observe(r *http.Request, provider string, body map[string]any, requestID st
 		SNI:                  sniOK,
 		AuthorityOK:          authorityOK,
 		XAPIKeyPresent:       r.Header.Get("X-Api-Key") != "",
+		APIKeyPresent:        r.Header.Get("Api-Key") != "",
 		AuthorizationPresent: r.Header.Get("Authorization") != "",
 		CredentialOK:         credentialOK,
 	}
@@ -890,6 +1074,16 @@ func writeOpenAIResponse(w http.ResponseWriter, requestBody map[string]any) {
 			if streamEventDelay > 0 && index < len(events)-1 {
 				time.Sleep(streamEventDelay)
 			}
+		}
+		if options, ok := requestBody["stream_options"].(map[string]any); ok && options["include_usage"] == true {
+			usage := openAIStreamEvent{ID: "chatcmpl-kind", Object: "chat.completion.chunk", Model: model,
+				Choices: []openAIStreamItem{}, Usage: &openAIResponseUsage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3}}
+			encoded, err := json.Marshal(usage)
+			if err != nil {
+				log.Printf("failed to encode synthetic usage: %v", err)
+				return
+			}
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", encoded)
 		}
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		return
