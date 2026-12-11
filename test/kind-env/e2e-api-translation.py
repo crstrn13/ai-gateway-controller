@@ -133,6 +133,15 @@ def record(name, passed, details, *, abort_on_failure=True):
         raise RuntimeError(f"assertion failed: {name}")
 
 
+def record_stream_contract(name, validator, raw, **expected):
+    try:
+        validator(raw, **expected)
+    except (AssertionError, ValueError, TypeError, KeyError) as error:
+        record(name, False, {"error": redact_text(str(error))})
+    else:
+        record(name, True, {"model": expected["model"]})
+
+
 def remove_interrupted_translation_auth_diagnostics():
     """Remove only exact run-owned route AuthPolicies left by an interrupted diagnostic run."""
     expected = {
@@ -757,23 +766,44 @@ def progressive_stream_request(name, url, body, *, extra_headers=None, record_re
         connection.request("POST", path, body=json.dumps(body, separators=(",", ":")), headers=headers)
         response = connection.getresponse()
         first_event = []
+        read_error = None
         while True:
-            line = response.readline()
+            try:
+                # IOBase.readline can discard its buffered line on a short
+                # chunk. Capture bytes incrementally only for failure probes.
+                line = response.read(1) if allow_incomplete else response.readline()
+            except http.client.IncompleteRead as error:
+                if not allow_incomplete:
+                    raise
+                first_event.append(error.partial)
+                read_error = "IncompleteRead"
+                break
             if not line:
                 break
             first_event.append(line)
-            if line in (b"\n", b"\r\n"):
+            if ((allow_incomplete and (first_event[-2:] == [b"\n", b"\n"]
+                                      or first_event[-4:] == [b"\r", b"\n", b"\r", b"\n"]))
+                    or (not allow_incomplete and line in (b"\n", b"\r\n"))):
                 break
         first_event_ms = (time.monotonic() - started) * 1000
-        if on_first_event is not None:
+        if on_first_event is not None and read_error is None:
             on_first_event()
-        read_error = None
+        remaining = bytearray()
         try:
-            remaining = response.read()
+            if allow_incomplete and read_error is None:
+                while True:
+                    chunk = response.read1(65536)
+                    if not chunk:
+                        if response.length:
+                            raise http.client.IncompleteRead(b"")
+                        break
+                    remaining.extend(chunk)
+            elif read_error is None:
+                remaining.extend(response.read())
         except http.client.IncompleteRead as error:
             if not allow_incomplete:
                 raise
-            remaining = error.partial
+            remaining.extend(error.partial)
             read_error = "IncompleteRead"
         response_body = b"".join(first_event) + remaining
         total_ms = (time.monotonic() - started) * 1000
@@ -804,8 +834,8 @@ def progressive_stream_request(name, url, body, *, extra_headers=None, record_re
     return 0, status, response_body, first_event_ms, total_ms, content_type
 
 
-def cancel_stream_request(url, body, *, extra_headers=None, on_first_event=None):
-    """Close both the response and connection while the backend stream is active."""
+def cancel_stream_request(url, body, *, extra_headers=None, on_first_event=None, protocol="openai"):
+    """Read partial text, then close the connection while the backend is active."""
     parsed = urllib.parse.urlsplit(url)
     connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=15)
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {KEY_VALUE}"}
@@ -824,13 +854,31 @@ def cancel_stream_request(url, body, *, extra_headers=None, on_first_event=None)
         connection.request("POST", path, body=json.dumps(body, separators=(",", ":")), headers=headers)
         response = connection.getresponse()
         first_event = []
+        content = ""
+        frame = []
+        captured_bytes = 0
         for _ in range(100):
-            line = response.readline()
+            line = response.readline(65537 - captured_bytes)
             if not line:
                 break
+            captured_bytes += len(line)
+            assert captured_bytes <= 65536, "cancellation stream exceeded capture limit"
             first_event.append(line)
+            frame.append(line)
             if line in (b"\n", b"\r\n"):
-                break
+                for event in strict_sse_events(b"".join(frame)):
+                    data = event["data"]
+                    assert isinstance(data, dict), "stream ended before cancellation"
+                    if protocol == "anthropic":
+                        if event["event"] == "content_block_delta":
+                            content += data.get("delta", {}).get("text", "")
+                    else:
+                        content += "".join(choice.get("delta", {}).get("content") or ""
+                                           for choice in data.get("choices", []))
+                frame = []
+                if content == "partial reply":
+                    break
+        assert content == "partial reply", "cancellation did not follow partial text"
         if on_first_event is not None:
             on_first_event()
         return str(response.status), b"".join(first_event)
@@ -886,9 +934,11 @@ def qualify_stream_failures(url, *, protocol, provider, auth_file, label):
                     state = backend_stream_lifecycle(diagnostic_id, provider=provider)
                     record(f"{name}-active-before-close", state.get("active") is True, state)
                 status, first_event = cancel_stream_request(
-                    url, body, extra_headers=headers, on_first_event=active_before_close)
-                record(f"{name}-received-event", status == "200" and b"data:" in first_event,
-                       {"http_status": status, "event_bytes": len(first_event)})
+                    url, body, extra_headers=headers, on_first_event=active_before_close, protocol=protocol)
+                # cancel_stream_request validates assembled text, including
+                # text split across multiple protocol deltas, before closing.
+                record(f"{name}-received-event", status == "200",
+                       {"http_status": status, "event_bytes": len(first_event), "partial_text_received": True})
                 expected_state = "cancelled"
             else:
                 _, status, raw, _, _, content_type = progressive_stream_request(
@@ -899,13 +949,13 @@ def qualify_stream_failures(url, *, protocol, provider, auth_file, label):
                 failure = assert_failed_stream(raw, protocol=protocol, expect_error=mode == "error")
                 record(f"{name}-client-observes-failure", True, failure)
                 expected_state = "error" if mode == "error" else "truncated"
-        except (AssertionError, RuntimeError, OSError, ValueError) as exc:
+        except (AssertionError, RuntimeError, OSError, ValueError, http.client.HTTPException) as exc:
             record(f"{name}-client-contract", False, {"error": redact_text(str(exc))}, abort_on_failure=False)
         try:
-            wait_stream_terminated(diagnostic_id, expected_state, provider=provider)
+            state = wait_stream_terminated(diagnostic_id, expected_state, provider=provider)
             receipts = [item for item in observation_reader(required=True) if item.get("diagnostic_id") == diagnostic_id]
             record(f"{name}-one-backend-request", len(receipts) == 1,
-                   {"request_count": len(receipts)})
+                   {"request_count": len(receipts), "lifecycle": state})
         except (AssertionError, RuntimeError, OSError, ValueError) as exc:
             record(f"{name}-backend-contract", False, {"error": redact_text(str(exc))}, abort_on_failure=False)
         try:
@@ -916,13 +966,14 @@ def qualify_stream_failures(url, *, protocol, provider, auth_file, label):
                  "messages": [{"role": "user", "content": "recovery control"}]},
                 auth_file=auth_file, extra_headers=[f"x-ipp-diagnostic-id: {control_id}"])
             response = json.loads(raw)
+            assert isinstance(response, dict), "recovery response must be an object"
             receipts = [item for item in observation_reader(required=True) if item.get("diagnostic_id") == control_id]
             expected_path = "/v1/messages" if provider else "/v1/chat/completions"
             valid = (response.get("type") == "message" and [
                         (block.get("type"), block.get("text")) for block in response.get("content", [])
                         if isinstance(block, dict)] == [("text", "translated reply")]
                      if protocol == "anthropic" else
-                     response.get("choices", [{}])[0].get("message", {}).get("content") ==
+                     openai_message_content(response) ==
                      ("anthropic translated reply" if provider else "translated reply"))
             record(f"{name}-control-recovers", rc == 0 and status == "200" and valid
                    and response.get("model") == "demo"
@@ -3926,14 +3977,16 @@ def qualify_unsupported_translation_inputs(auth_file, externalmodel_url):
         ("tool-choice-without-tools", {"tool_choice": "required"}),
     ):
         diagnostic_id = compact_translation_diagnostic_id(ROUTE_TRACE_PREFIX, "unsupported-" + case_name)
+        body_marker = "invalid-field-" + diagnostic_id
         rc, invalid_status, invalid_raw = curl_request(
             "externalmodel-anthropic-invalid-" + case_name, externalmodel_url,
             {"model": "demo", "max_tokens": 32,
-             "messages": [{"role": "user", "content": "invalid-field"}], **invalid_fields},
+             "messages": [{"role": "user", "content": body_marker}], **invalid_fields},
             auth_file=auth_file, extra_headers=[f"x-ipp-diagnostic-id: {diagnostic_id}"])
         invalid_response = json.loads(invalid_raw)
         rejected_receipts = [item for item in provider_aware_observations(required=True)
-                             if item.get("diagnostic_id") == diagnostic_id]
+                             if item.get("diagnostic_id") == diagnostic_id
+                             or body_marker in item.get("message_text", [])]
         record("externalmodel_unsupported_" + case_name + "_rejected_before_upstream",
                rc == 0 and invalid_status == "400" and not rejected_receipts
                and isinstance(invalid_response.get("error"), dict)
@@ -3983,11 +4036,11 @@ def qualify_anthropic_stream_contract(auth_file, externalmodel_url):
             "progressive_delivery_ms": round(total_ms - first_ms, 1), "termination": "[DONE]" in stream_data,
             "upstream_path": stream_observation.get("path"), "credential_ok": stream_observation.get("credential_ok")})
 
-    assert_openai_stream(stream_raw, model="demo", text="anthropic translated stream",
+    record_stream_contract("externalmodel_anthropic_strict_sse_contract", assert_openai_stream,
+                         stream_raw, model="demo", text="anthropic translated stream",
                          finish_reason="tool_calls",
                          usage={"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10},
                          tool={"name": "lookup", "arguments": {"ok": True}})
-    record("externalmodel_anthropic_strict_sse_contract", True, {"model": "demo", "usage_tokens": 10})
     qualify_stream_failures(externalmodel_url, protocol="openai", provider=True,
                             auth_file=auth_file, label="externalmodel-anthropic")
 
@@ -5709,7 +5762,7 @@ def test_externalmodel_provider_aware_translation(auth_file, gateway_auth_contex
         {"model": "demo", "max_tokens": 32, "stream": True,
          "messages": [{"role": "user", "content": cancel_marker}]},
         extra_headers=["x-provider-format: openai-chat", f"x-ipp-diagnostic-id: {cancel_id}"])
-    wait_stream_terminated(cancel_id, "cancelled", provider=True)
+    cancel_state = wait_stream_terminated(cancel_id, "cancelled", provider=True)
     cancel_observation = wait_provider_observation(
         lambda item: item.get("diagnostic_id") == cancel_id, "canceled Anthropic SSE")
     anthro_again_served = wait_externalmodel_revision({"provider-api-translation-anthropic"},
@@ -5721,14 +5774,19 @@ def test_externalmodel_provider_aware_translation(auth_file, gateway_auth_contex
     wait_for_externalmodel_route("demo-model/provider-api-translation-openai", "/v1/chat/completions",
                                 "after-cancel-openai")
     record("externalmodel_cancellation_is_request_scoped",
-           cancel_status == "200" and b"data:" in first_event and cancel_observation.get("path") == "/v1/messages"
+           cancel_status == "200" and bool(first_event)
+           and cancel_state.get("diagnostic_id") == cancel_id
+           and cancel_state.get("active") is False and cancel_state.get("state") == "cancelled"
+           and cancel_observation.get("path") == "/v1/messages"
            and after_cancel["published_digest"] != anthro_again["published_digest"]
            and all(pod["accepted_revision"] == anthro_again["published_digest"]
                    and pod["serving_revision"] == anthro_again["published_digest"]
                    for pod in anthro_again_served["pods"] if pod["ready"] and not pod["deleting"]),
            {"canceled_stream_status": cancel_status, "first_event_received": bool(first_event),
+            "partial_text_received": True,
             "canceled_stream_provider_path": cancel_observation.get("path"),
-            "canceled_stream_backend_state": "cancelled",
+            "canceled_stream_backend_state": cancel_state.get("state"),
+            "canceled_stream_backend_diagnostic_id": cancel_state.get("diagnostic_id"),
             "canceled_stream_revision": anthro_again["published_digest"],
             "next_published_revision": after_cancel["published_digest"]})
     next_marker = "externalmodel-after-cancel-openai"
@@ -6224,6 +6282,7 @@ def cleanup():
                                           "api-translation-bedrock-mantle", "--ignore-not-found",
                                           "--wait=false", check=False)
                         provider_definitions_removed = removed.returncode == 0
+                        time.sleep(1)
                         continue
                     if serving_revision_converged and filter_config_restored:
                         restored = True
@@ -7296,9 +7355,9 @@ def main():
             "total_response_ms": round(stream_total_ms, 1),
             "progressive_delivery_gap_ms": round(stream_total_ms - stream_first_ms, 1)})
 
-    assert_anthropic_stream(stream_raw, model="demo", text="translated stream reply",
+    record_stream_contract("shared_anthropic_strict_sse_contract", assert_anthropic_stream,
+                            stream_raw, model="demo", text="translated stream reply",
                             stop_reason="end_turn", usage={"input_tokens": 1, "output_tokens": 2})
-    record("shared_anthropic_strict_sse_contract", True, {"model": "demo", "usage_tokens": 3})
     qualify_stream_failures(f"http://127.0.0.1:{GATEWAY_PORT}/v1/messages",
                             protocol="anthropic", provider=False, auth_file=auth_cfg, label="shared-anthropic")
 
@@ -7332,8 +7391,8 @@ def main():
             "total_response_ms": round(openai_total_ms, 1),
             "progressive_delivery_gap_ms": round(openai_total_ms - openai_first_ms, 1)})
 
-    assert_openai_stream(openai_raw, model="demo", text="translated stream reply", finish_reason="stop")
-    record("shared_openai_strict_sse_contract", True, {"model": "demo"})
+    record_stream_contract("shared_openai_strict_sse_contract", assert_openai_stream,
+                           openai_raw, model="demo", text="translated stream reply", finish_reason="stop")
     qualify_stream_failures(f"http://127.0.0.1:{GATEWAY_PORT}/v1/chat/completions",
                             protocol="openai", provider=False, auth_file=auth_cfg, label="shared-openai")
 

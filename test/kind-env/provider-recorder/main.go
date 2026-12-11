@@ -142,6 +142,7 @@ type streamLifecycle struct {
 	State        string `json:"state"`
 	Active       bool   `json:"active"`
 	ActiveCalls  int    `json:"active_calls"`
+	completedAt  time.Time
 }
 
 var streamLifecycles = struct {
@@ -149,19 +150,36 @@ var streamLifecycles = struct {
 	items map[string]streamLifecycle
 }{items: make(map[string]streamLifecycle)}
 
-func setStreamLifecycle(id, state string, active bool) {
+func setStreamLifecycle(id, state string, active bool) bool {
 	streamLifecycles.Lock()
 	defer streamLifecycles.Unlock()
-	// Retain a bounded history without evicting active requests.
-	if len(streamLifecycles.items) >= 256 {
+	previous, exists := streamLifecycles.items[id]
+	if active && exists && previous.Active {
+		return false
+	}
+	// Admission reserves the ID. Terminal updates never evict history, even
+	// at capacity; new IDs may evict only the oldest completed request.
+	if !exists && active && len(streamLifecycles.items) >= 256 {
+		oldest := ""
 		for key, item := range streamLifecycles.items {
-			if !item.Active {
-				delete(streamLifecycles.items, key)
-				break
+			if !item.Active && (oldest == "" || item.completedAt.Before(streamLifecycles.items[oldest].completedAt)) {
+				oldest = key
 			}
 		}
+		if oldest == "" {
+			return false
+		}
+		delete(streamLifecycles.items, oldest)
 	}
-	streamLifecycles.items[id] = streamLifecycle{DiagnosticID: id, State: state, Active: active}
+	if !active && (!exists || !previous.Active) {
+		return false
+	}
+	item := streamLifecycle{DiagnosticID: id, State: state, Active: active}
+	if !active {
+		item.completedAt = time.Now()
+	}
+	streamLifecycles.items[id] = item
+	return true
 }
 
 func handleStreamLifecycle(w http.ResponseWriter, r *http.Request) {
@@ -208,7 +226,9 @@ func main() {
 	}
 	mux.HandleFunc("/v1/chat/completions", config.handleInference)
 	mux.HandleFunc("/v1/messages", config.handleInference)
-	mux.HandleFunc("/openai/deployments/mock-azure-model/chat/completions", config.handleInference)
+	if config.responseMode == "provider-aware" {
+		mux.HandleFunc("/openai/deployments/mock-azure-model/chat/completions", config.handleInference)
+	}
 
 	listenAddress := os.Getenv("LISTEN_ADDR")
 	if listenAddress == "" {
@@ -503,7 +523,10 @@ func writeStreamFailureFixture(w http.ResponseWriter, r *http.Request, body map[
 		http.Error(w, "failure fixture requires a diagnostic id", http.StatusBadRequest)
 		return true
 	}
-	setStreamLifecycle(id, "started", true)
+	if !setStreamLifecycle(id, "started", true) {
+		http.Error(w, "failure fixture is already active or lifecycle capacity is exhausted", http.StatusServiceUnavailable)
+		return true
+	}
 	state := "completed"
 	defer func() { setStreamLifecycle(id, state, false) }()
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -580,13 +603,22 @@ func writeStreamFailureFixture(w http.ResponseWriter, r *http.Request, body map[
 		// Abort the HTTP body without a normal SSE terminal or HTTP chunk terminator.
 		panic(http.ErrAbortHandler)
 	case "error":
-		state = "error"
 		payload := `{"type":"error","error":{"type":"overloaded_error","message":"synthetic stream failure"}}`
+		var err error
 		if anthropic {
-			_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", payload)
+			_, err = fmt.Fprintf(w, "event: error\ndata: %s\n\n", payload)
 		} else {
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+			_, err = fmt.Fprintf(w, "data: %s\n\n", payload)
 		}
+		if err != nil {
+			state = "write_error"
+			return true
+		}
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			state = "write_error"
+			return true
+		}
+		state = "error"
 	}
 	return true
 }
@@ -813,7 +845,10 @@ func observe(r *http.Request, provider string, body map[string]any, requestID st
 		observation.Stream = stream
 	}
 	if authorization := r.Header.Get("Authorization"); authorization != "" {
-		observation.AuthorizationScheme = strings.SplitN(authorization, " ", 2)[0]
+		observation.AuthorizationScheme = "other"
+		if scheme, _, hasValue := strings.Cut(authorization, " "); hasValue && strings.EqualFold(scheme, "Bearer") {
+			observation.AuthorizationScheme = "Bearer"
+		}
 	}
 	messages, _ := body["messages"].([]any)
 	for _, item := range messages {

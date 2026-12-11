@@ -1,4 +1,5 @@
 import ast
+import http.client
 import json
 import pathlib
 import sys
@@ -6,6 +7,7 @@ import unittest
 from types import SimpleNamespace
 
 from api_translation_contract import (
+    strict_sse_events,
     authorino_expression_fingerprints,
     authorino_authconfig_readiness,
     authorino_event_context,
@@ -24,7 +26,57 @@ from api_translation_contract import (
 )
 
 
+def harness_functions(names, namespace):
+    source = pathlib.Path(__file__).with_name("e2e-api-translation.py")
+    functions = [node for node in ast.parse(source.read_text()).body
+                 if isinstance(node, ast.FunctionDef) and node.name in names]
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
+    return namespace
+
+
 class TranslationRuntimeContractTest(unittest.TestCase):
+    def test_strict_stream_failures_are_recorded_and_respect_keep_going(self):
+        for keep_going in (False, True):
+            result = {"assertions": [], "keep_going": keep_going}
+            namespace = harness_functions({"record", "record_stream_contract"}, {
+                "RESULT": result, "RESULTS": None, "save_json": lambda *args: None,
+                "redact_text": lambda text: text, "print": lambda *args: None,
+            })
+            def invalid_stream(*args, **kwargs):
+                raise AssertionError("missing terminal")
+            if keep_going:
+                namespace["record_stream_contract"]("strict", invalid_stream, b"", model="demo")
+            else:
+                with self.assertRaises(RuntimeError):
+                    namespace["record_stream_contract"]("strict", invalid_stream, b"", model="demo")
+            self.assertEqual(result["assertions"][0]["result"], "FAIL")
+            self.assertIn("missing terminal", result["assertions"][0]["details"]["error"])
+
+    def test_rejected_request_receipts_are_detected_without_diagnostic_headers(self):
+        for contacted in (False, True):
+            receipts, records, markers = [], [], []
+            def curl_request(name, url, body, **kwargs):
+                diagnostic_id = kwargs["extra_headers"][0].split(": ")[1]
+                if "-invalid-" in name:
+                    marker = body["messages"][0]["content"]
+                    markers.append(marker)
+                    if contacted:
+                        receipts.append({"message_text": [marker]})
+                    return 0, "400", '{"error":{"message":"unsupported"}}'
+                receipts.append({"diagnostic_id": diagnostic_id, "path": "/v1/messages"})
+                return 0, "200", '{"choices":[{"message":{"content":"anthropic translated reply"}}]}'
+            namespace = harness_functions({"qualify_unsupported_translation_inputs"}, {
+                "json": json, "ROUTE_TRACE_PREFIX": "run",
+                "compact_translation_diagnostic_id": compact_translation_diagnostic_id,
+                "curl_request": curl_request, "provider_aware_observations": lambda **kwargs: receipts,
+                "record": lambda name, passed, details: records.append((name, passed)),
+            })
+            namespace["qualify_unsupported_translation_inputs"](None, "http://unused")
+            self.assertEqual(len(set(markers)), 2)
+            self.assertEqual([passed for name, passed in records if "rejected_before" in name],
+                             [not contacted, not contacted])
+            self.assertTrue(all(passed for name, passed in records if "valid_control" in name))
+
     def test_externalmodel_snapshot_waits_for_replaced_deployment(self):
         source = pathlib.Path(__file__).with_name("e2e-api-translation.py")
         tree = ast.parse(source.read_text())
@@ -68,8 +120,8 @@ class TranslationRuntimeContractTest(unittest.TestCase):
     def test_stream_failure_runs_recovery_and_later_cases_after_client_failure(self):
         source = pathlib.Path(__file__).with_name("e2e-api-translation.py")
         tree = ast.parse(source.read_text())
-        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
-                        and node.name == "qualify_stream_failures")
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"qualify_stream_failures", "openai_message_content"}]
         records, controls = [], []
         def record(name, passed, details, *, abort_on_failure=True):
             records.append((name, passed))
@@ -81,12 +133,17 @@ class TranslationRuntimeContractTest(unittest.TestCase):
             return {}
         def curl_request(name, url, body, **kwargs):
             controls.append(name)
+            if len(controls) == 1:
+                return 0, "200", '{"model":"demo","choices":[]}'
+            if len(controls) == 2:
+                return 0, "200", '[]'
             return 0, "200", json.dumps({"model": "demo", "choices": [
                 {"message": {"content": "translated reply"}}]})
         receipts = [{"diagnostic_id": f"shared-stream-{mode}{suffix}",
                      "path": "/v1/chat/completions", "model": "demo"}
                     for mode in ("error", "truncate", "cancel") for suffix in ("", "-control")]
         namespace = {"json": json, "EVIDENCE": pathlib.Path("/unused"), "ROUTE_TRACE_PREFIX": "",
+                     "http": http,
                      "observations": lambda **kwargs: receipts, "provider_aware_observations": None,
                      "compact_translation_diagnostic_id": lambda prefix, name: name,
                      "progressive_stream_request": lambda *args, **kwargs: (0, "200", b"", 0, 0, "text/event-stream"),
@@ -95,11 +152,13 @@ class TranslationRuntimeContractTest(unittest.TestCase):
                      "wait_stream_terminated": lambda *args, **kwargs: None,
                      "curl_request": curl_request, "save_json": lambda *args: None,
                      "redact_text": lambda text: text, "record": record}
-        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
         namespace["qualify_stream_failures"]("http://unused", protocol="openai", provider=False,
                                              auth_file=None, label="shared")
         self.assertIn(("shared-stream-error-client-contract", False), records)
         self.assertEqual(len(controls), 3)
+        self.assertIn(("shared-stream-error-control-recovers", False), records)
+        self.assertIn(("shared-stream-truncate-recovery-contract", False), records)
         self.assertIn(("shared-stream-cancel-control-recovers", True), records)
 
     def test_pod_image_identity_accepts_only_correlated_runtime_digest(self):
@@ -488,6 +547,22 @@ class StrictStreamingContractTest(unittest.TestCase):
     def test_anthropic_text_usage_and_completion(self):
         self.check_anthropic(self.anthropic_events())
 
+    def test_usage_must_be_a_separate_chunk_after_finish(self):
+        for position in (1, 3):
+            events = self.openai_events()
+            events[position]["usage"] = events.pop(-2)["usage"]
+            with self.subTest(position=position), self.assertRaises(AssertionError):
+                self.check_openai(events)
+
+    def test_anthropic_block_indices_are_integers_not_booleans_or_floats(self):
+        for value in (False, 0.0):
+            for positions in ((1,), (2,), (3,), (1, 2, 3)):
+                events = self.anthropic_events()
+                for position in positions:
+                    events[position]["index"] = value
+                with self.subTest(value=value, positions=positions), self.assertRaises(AssertionError):
+                    self.check_anthropic(events)
+
     def test_openai_rejects_missing_duplicate_or_early_terminal(self):
         events = self.openai_events()
         for broken in (events[:-1], events + ["[DONE]"], ["[DONE]"] + events, events[:3] + ["[DONE]"]):
@@ -523,6 +598,12 @@ class StrictStreamingContractTest(unittest.TestCase):
             {"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "true}"}}]},
              "finish_reason": None}]})
         self.check_openai(events, tool={"name": "lookup", "arguments": {"ok": True}})
+        later = events[4]["choices"][0]["delta"]["tool_calls"][0]
+        for field, value in (("id", "call-2"), ("type", "not-function")):
+            later[field] = value
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                self.check_openai(events, tool={"name": "lookup", "arguments": {"ok": True}})
+            del later[field]
         with self.assertRaises(AssertionError):
             self.check_openai(events, tool={"name": "lookup", "arguments": {"ok": False}})
         events[4]["choices"][0]["delta"]["tool_calls"][0]["index"] = 2
@@ -574,8 +655,34 @@ class StrictStreamingContractTest(unittest.TestCase):
         with self.assertRaises(UnicodeDecodeError):
             strict_sse_events(b'data: {"text":"\xff"}\n\n')
 
+    def test_parser_rejects_non_json_numeric_constants(self):
+        from api_translation_contract import strict_sse_events
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(constant=constant), self.assertRaises(AssertionError):
+                strict_sse_events(('data: {"value":' + constant + '}\n\n').encode())
+        self.assertEqual(strict_sse_events(b'data: {"value":7}\n\n')[0]["data"], {"value": 7})
+
 
 class FailedStreamingContractTest(unittest.TestCase):
+    def test_error_must_be_valid_and_follow_output_without_later_content(self):
+        from api_translation_contract import assert_failed_stream
+        for protocol in ("openai", "anthropic"):
+            partial = ({"choices": [{"delta": {"content": "partial reply"}}]} if protocol == "openai"
+                       else {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "partial reply"}})
+            error = {"type": "error", "error": {"type": "overloaded_error", "message": "failure"}}
+            wire = lambda events: StrictStreamingContractTest.wire(events, anthropic=protocol == "anthropic")
+            assert_failed_stream(wire([partial, error]), protocol=protocol, expect_error=True)
+            for events in ([partial, {**error, "error": None}], [error, partial],
+                           [partial, error, partial], [partial, {**error, "type": "ping"}]):
+                if protocol == "openai" and events[-1].get("type") == "ping":
+                    continue
+                with self.subTest(protocol=protocol, events=events), self.assertRaises(AssertionError):
+                    assert_failed_stream(wire(events), protocol=protocol, expect_error=True)
+            if protocol == "anthropic":
+                raw = wire([partial, error]).replace(b"event: error", b"event: ping")
+                with self.assertRaises(AssertionError):
+                    assert_failed_stream(raw, protocol=protocol, expect_error=True)
+
     def test_partial_openai_stream_requires_error_or_missing_terminal(self):
         from api_translation_contract import assert_failed_stream
         chunks = [
@@ -666,12 +773,32 @@ class StreamingHTTPClientTest(unittest.TestCase):
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                frame = b'data: {"partial":true}\n\n'
-                self.wfile.write(f"{len(frame):x}\r\n".encode() + frame + b"\r\n")
+                if self.path == "/first-cut":
+                    frame = b'data: {"partial":'
+                elif self.path == "/cancel":
+                    frame = (b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+                             b'data: {"choices":[{"delta":{"content":"partial "}}]}\n\n'
+                             b'data: {"choices":[{"delta":{"content":"reply"}}]}\n\n')
+                elif self.path == "/cancel-anthropic":
+                    frame = (b'event: message_start\ndata: {"type":"message_start"}\n\n'
+                             b'event: content_block_delta\ndata: {"type":"content_block_delta",'
+                             b'"delta":{"type":"text_delta","text":"partial reply"}}\n\n')
+                else:
+                    frame = b'data: {"partial":true}\n\n'
+                declared_size = len(frame) + (10 if self.path == "/first-cut" else 0)
+                self.wfile.write(f"{declared_size:x}\r\n".encode() + frame)
+                if self.path != "/first-cut":
+                    self.wfile.write(b"\r\n")
+                if self.path == "/body-cut":
+                    self.wfile.write(b'100\r\ndata: {"second":')
                 self.wfile.flush()
-                if self.path == "/cancel":
+                if self.path in {"/cancel", "/cancel-anthropic"}:
                     self.connection.settimeout(3)
-                    if self.rfile.read(1) == b"":
+                    try:
+                        closed = self.rfile.read(1) == b""
+                    except ConnectionResetError:
+                        closed = True
+                    if closed:
                         disconnected.set()
                 self.close_connection = True
 
@@ -693,6 +820,7 @@ class StreamingHTTPClientTest(unittest.TestCase):
             "RESULTS": pathlib.Path(temp.name) / "results.json", "EVIDENCE": pathlib.Path(temp.name),
             "save_json": lambda path, value: self.evidence.update({path.name: value}),
             "redact_text": lambda text: text,
+            "strict_sse_events": strict_sse_events,
         }
         source = pathlib.Path(__file__).with_name("e2e-api-translation.py")
         functions = [node for node in ast.parse(source.read_text()).body if isinstance(node, ast.FunctionDef)
@@ -716,8 +844,39 @@ class StreamingHTTPClientTest(unittest.TestCase):
             self.base_url + "/cancel", {}, on_first_event=lambda: callback.append(True))
         self.assertEqual(status, "200")
         self.assertTrue(first_event.endswith(b"\n\n"))
+        text = "".join(choice.get("delta", {}).get("content", "")
+                       for event in strict_sse_events(first_event) for choice in event["data"]["choices"])
+        self.assertEqual(text, "partial reply")
         self.assertEqual(callback, [True])
         self.assertTrue(self.disconnected.wait(2), "client left its streaming socket open")
+
+    def test_first_frame_truncation_preserves_partial_bytes_and_transport_error(self):
+        import http.client
+        request = self.namespace["progressive_stream_request"]
+        with self.assertRaises(http.client.IncompleteRead):
+            request("strict-first-cut", self.base_url + "/first-cut", {})
+        result = request("first-cut", self.base_url + "/first-cut", {}, allow_incomplete=True)
+        self.assertEqual(result[2], b'data: {"partial":')
+        self.assertEqual(self.evidence["first-cut-progressive-response.json"]["transport_error"], "IncompleteRead")
+        with self.assertRaises(AssertionError):
+            strict_sse_events(result[2])
+
+    def test_cancellation_waits_for_anthropic_text(self):
+        status, captured = self.namespace["cancel_stream_request"](
+            self.base_url + "/cancel-anthropic", {}, protocol="anthropic")
+        self.assertEqual(status, "200")
+        self.assertIn(b'"partial reply"', captured)
+        self.assertTrue(self.disconnected.wait(2))
+
+    def test_body_truncation_preserves_bytes_inside_the_last_http_chunk(self):
+        result = self.namespace["progressive_stream_request"](
+            "body-cut", self.base_url + "/body-cut", {}, allow_incomplete=True)
+        self.assertEqual(result[2], b'data: {"partial":true}\n\ndata: {"second":')
+        self.assertEqual(self.evidence["body-cut-progressive-response.json"]["transport_error"], "IncompleteRead")
+
+    def test_cancellation_rejects_a_stream_without_partial_text(self):
+        with self.assertRaises(AssertionError):
+            self.namespace["cancel_stream_request"](self.base_url + "/truncate", {})
 
 
 if __name__ == "__main__":

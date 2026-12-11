@@ -5,6 +5,10 @@ import json
 import re
 
 
+def _reject_json_constant(value):
+    raise ValueError(f"invalid JSON numeric constant: {value}")
+
+
 def strict_sse_events(raw):
     """Parse complete UTF-8 SSE frames; reject malformed JSON and partial frames."""
     text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
@@ -29,8 +33,8 @@ def strict_sse_events(raw):
             continue
         payload = "\n".join(data)
         try:
-            decoded = payload if payload == "[DONE]" else json.loads(payload)
-        except json.JSONDecodeError as error:
+            decoded = payload if payload == "[DONE]" else json.loads(payload, parse_constant=_reject_json_constant)
+        except ValueError as error:
             raise AssertionError("SSE data is not valid JSON") from error
         if not isinstance(decoded, dict) and payload != "[DONE]":
             raise AssertionError("SSE data must be an object or [DONE]")
@@ -56,6 +60,7 @@ def assert_openai_stream(raw, *, model, text, finish_reason, usage=None, tool=No
         assert chunk["id"] == stream_id, "stream identity changed"
         if chunk.get("usage") is not None:
             assert observed_usage is None, "duplicate usage"
+            assert finished and chunk.get("choices") == [], "usage must follow finish in a usage-only chunk"
             observed_usage = chunk["usage"]
         choices = chunk.get("choices")
         assert isinstance(choices, list), "missing choices"
@@ -75,11 +80,13 @@ def assert_openai_stream(raw, *, model, text, finish_reason, usage=None, tool=No
         content.append(delta.get("content") or "")
         for call in delta.get("tool_calls", []):
             index = call.get("index")
-            assert isinstance(index, int) and index >= 0, "invalid tool index"
+            assert type(index) is int and index >= 0, "invalid tool index"
             if index not in tools:
                 assert index == len(tools), "out-of-order tool index"
                 assert call.get("id") and call.get("type") == "function", "missing tool identity"
-                tools[index] = {"name": "", "arguments": ""}
+                tools[index] = {"name": "", "arguments": "", "id": call["id"], "type": call["type"]}
+            for field in ("id", "type"):
+                assert field not in call or call[field] == tools[index][field], "tool identity changed"
             function = call.get("function", {})
             tools[index]["name"] += function.get("name") or ""
             tools[index]["arguments"] += function.get("arguments") or ""
@@ -124,6 +131,7 @@ def assert_anthropic_stream(raw, *, model, text, stop_reason, usage):
             observed_usage.update(message.get("usage", {}))
         elif name == "content_block_start":
             index = data.get("index")
+            assert type(index) is int, "invalid block index"
             assert not delta_seen and index == len(blocks), "invalid block start"
             block = data.get("content_block", {})
             assert block.get("type") == "text", "unexpected content block"
@@ -131,6 +139,7 @@ def assert_anthropic_stream(raw, *, model, text, stop_reason, usage):
             content.append(block.get("text", ""))
         elif name in {"content_block_delta", "content_block_stop"}:
             index = data.get("index")
+            assert type(index) is int, "invalid block index"
             assert not delta_seen and blocks.get(index) is True, "event for inactive block"
             if name == "content_block_stop":
                 blocks[index] = False
@@ -163,16 +172,24 @@ def assert_failed_stream(raw, *, protocol, expect_error):
         if data == "[DONE]":
             terminal = True
             continue
-        has_error = has_error or "error" in data
+        if "error" in data:
+            assert isinstance(data["error"], dict) and data["error"], "invalid protocol error"
+            if protocol == "anthropic":
+                assert event["event"] == "error" and data.get("type") == "error", "invalid error framing"
+            assert "".join(content) == "partial reply", "error did not follow partial content"
+            has_error = True
+        fragment = []
         if protocol == "openai":
             for choice in data.get("choices", []):
-                content.append(choice.get("delta", {}).get("content") or "")
+                fragment.append(choice.get("delta", {}).get("content") or "")
                 finished = finished or choice.get("finish_reason") is not None
         else:
             if event["event"] == "content_block_delta":
-                content.append(data.get("delta", {}).get("text", ""))
+                fragment.append(data.get("delta", {}).get("text", ""))
             terminal = terminal or event["event"] == "message_stop"
             finished = finished or data.get("delta", {}).get("stop_reason") is not None
+        assert not has_error or not any(fragment), "content after protocol error"
+        content.extend(fragment)
     assert "".join(content) == "partial reply", "failure did not follow partial content"
     assert not finished, "failed stream emitted a successful finish reason"
     assert not terminal or has_error, "failed stream emitted a normal terminal without an error"
