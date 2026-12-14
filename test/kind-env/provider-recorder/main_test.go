@@ -21,7 +21,7 @@ func TestAuthorizationObservationNeverStoresUnrecognizedValues(t *testing.T) {
 		{"", ""}, {"synthetic-raw-token", "other"}, {"synthetic-token value", "other"},
 		{"Bearer synthetic-token", "Bearer"}, {"bearer synthetic-token", "Bearer"},
 	} {
-		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", nil)
 		request.Header.Set("Authorization", test.header)
 		got := observe(request, "provider-aware", nil, "", true, true, true)
 		if got.AuthorizationScheme != test.scheme {
@@ -61,7 +61,7 @@ func TestLifecycleAdmissionPreservesActiveRequestsAndBoundedHistory(t *testing.T
 			t.Fatal("rejected a request below capacity")
 		}
 	}
-	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", nil)
 	body := map[string]any{"stream": true, "messages": []any{map[string]any{"content": "translation-contract-stream-error"}}}
 	for _, id := range []string{"same-id", "overflow"} {
 		request.Header.Set("X-Ipp-Diagnostic-Id", id)
@@ -113,14 +113,14 @@ func (w *terminalFailureWriter) FlushError() error {
 	if w.failFlush && w.flushes == 2 {
 		return errors.New("synthetic flush failure")
 	}
-	w.ResponseRecorder.Flush()
+	w.Flush()
 	return nil
 }
 
 func TestErrorFixtureRecordsWriteAndFlushFailures(t *testing.T) {
 	for _, mode := range []string{"write", "flush", "success"} {
 		id := "terminal-" + mode
-		request := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", nil)
 		request.Header.Set("X-Ipp-Diagnostic-Id", id)
 		writer := &terminalFailureWriter{ResponseRecorder: httptest.NewRecorder(), failWrite: mode == "write", failFlush: mode == "flush"}
 		body := map[string]any{"stream": true, "messages": []any{map[string]any{"content": "translation-contract-stream-error"}}}

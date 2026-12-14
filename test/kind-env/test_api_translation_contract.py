@@ -1,9 +1,11 @@
 import ast
 import http.client
+import io
 import json
 import pathlib
 import sys
 import unittest
+import urllib.parse
 from types import SimpleNamespace
 
 from api_translation_contract import (
@@ -35,6 +37,56 @@ def harness_functions(names, namespace):
 
 
 class TranslationRuntimeContractTest(unittest.TestCase):
+    def test_malformed_cancellation_payloads_still_run_backend_checks_and_recovery(self):
+        for protocol, payload in (
+            ("openai", {"choices": None}),
+            ("openai", {"choices": {"delta": {}}}),
+            ("openai", {"choices": [None]}),
+            ("openai", {"choices": [{"delta": None}]}),
+            ("openai", {"choices": [{"delta": {"content": ["partial reply"]}}]}),
+            ("anthropic", {"type": "content_block_delta", "delta": None}),
+            ("anthropic", {"type": "content_block_delta", "delta": {"text": ["partial reply"]}}),
+        ):
+            with self.subTest(protocol=protocol, payload=payload):
+                raw = StrictStreamingContractTest.wire([payload], anthropic=protocol == "anthropic")
+                closed, controls, backend_checks, records = [], [], [], []
+                response = SimpleNamespace(status=200, readline=io.BytesIO(raw).readline,
+                                           close=lambda: closed.append("response"))
+                connection = SimpleNamespace(request=lambda *args, **kwargs: None,
+                                             getresponse=lambda: response,
+                                             close=lambda: closed.append("connection"))
+                receipts = [{"diagnostic_id": f"shared-stream-{mode}{suffix}",
+                             "path": "/v1/chat/completions", "model": "demo"}
+                            for mode in ("error", "truncate", "cancel") for suffix in ("", "-control")]
+                def curl_request(name, *args, **kwargs):
+                    controls.append(name)
+                    body = ({"type": "message", "content": [{"type": "text", "text": "translated reply"}]}
+                            if protocol == "anthropic" else {"choices": [{"message": {"content": "translated reply"}}]})
+                    return 0, "200", json.dumps({"model": "demo", **body})
+                namespace = harness_functions(
+                    {"cancel_stream_request", "qualify_stream_failures", "openai_message_content"}, {
+                        "http": SimpleNamespace(client=SimpleNamespace(HTTPConnection=lambda *args, **kwargs: connection,
+                                                                       HTTPException=http.client.HTTPException)),
+                        "urllib": urllib,
+                        "json": json, "KEY_VALUE": "synthetic-key", "GATEWAY_AUTHORITY": None,
+                        "GATEWAY_PORT": None, "EVIDENCE": pathlib.Path("/unused"), "ROUTE_TRACE_PREFIX": "",
+                        "observations": lambda **kwargs: receipts, "provider_aware_observations": None,
+                        "compact_translation_diagnostic_id": lambda prefix, name: name,
+                        "progressive_stream_request": lambda *args, **kwargs: (0, "200", b"", 0, 0, "text/event-stream"),
+                        "strict_sse_events": strict_sse_events, "assert_failed_stream": lambda *args, **kwargs: {},
+                        "wait_stream_terminated": lambda name, *args, **kwargs: backend_checks.append(name),
+                        "curl_request": curl_request, "save_json": lambda *args: None,
+                        "redact_text": lambda text: text,
+                        "record": lambda name, passed, details, **kwargs: records.append((name, passed)),
+                    })
+                namespace["qualify_stream_failures"]("http://localhost:1234", protocol=protocol,
+                                                     provider=False, auth_file=None, label="shared")
+                self.assertIn(("shared-stream-cancel-client-contract", False), records)
+                self.assertIn(("shared-stream-cancel-control-recovers", True), records)
+                self.assertEqual(len(controls), 3)
+                self.assertEqual(len(backend_checks), 3)
+                self.assertEqual(closed, ["response", "connection"])
+
     def test_strict_stream_failures_are_recorded_and_respect_keep_going(self):
         for keep_going in (False, True):
             result = {"assertions": [], "keep_going": keep_going}
@@ -610,6 +662,26 @@ class StrictStreamingContractTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.check_openai(events, tool={"name": "lookup", "arguments": {"ok": True}})
 
+    def test_tool_arguments_preserve_json_types_but_ignore_object_order_and_formatting(self):
+        expected = {"enabled": True, "items": [False, 1, {"label": "ok"}]}
+        for raw, valid in (
+            ('{ "items": [false, 1, {"label": "ok"}], "enabled": true }', True),
+            ('{"enabled":true,"items":[false,1.0,{"label":"ok"}]}', True),
+            ('{"enabled":1,"items":[false,1,{"label":"ok"}]}', False),
+            ('{"enabled":true,"items":[0,1,{"label":"ok"}]}', False),
+            ('{"enabled":true,"items":[false,true,{"label":"ok"}]}', False),
+        ):
+            events = self.openai_events()
+            events.insert(3, {"id": "chat-1", "object": "chat.completion.chunk", "model": "demo", "choices": [
+                {"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call-1", "type": "function",
+                 "function": {"name": "lookup", "arguments": raw}}]}, "finish_reason": None}]})
+            with self.subTest(raw=raw):
+                if valid:
+                    self.check_openai(events, tool={"name": "lookup", "arguments": expected})
+                else:
+                    with self.assertRaisesRegex(AssertionError, "tool arguments differ"):
+                        self.check_openai(events, tool={"name": "lookup", "arguments": expected})
+
     def test_anthropic_rejects_open_or_unknown_blocks_and_duplicate_terminal(self):
         events = self.anthropic_events()
         for broken in (events[:3] + events[4:], events[:1] + events[2:], events + [events[-1]], events[:-1]):
@@ -664,6 +736,20 @@ class StrictStreamingContractTest(unittest.TestCase):
 
 
 class FailedStreamingContractTest(unittest.TestCase):
+    def test_failed_stream_rejects_all_protocol_data_after_terminal(self):
+        from api_translation_contract import assert_failed_stream
+        for protocol in ("openai", "anthropic"):
+            partial = ({"choices": [{"delta": {"content": "partial reply"}}]} if protocol == "openai"
+                       else {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "partial reply"}})
+            error = {"type": "error", "error": {"message": "synthetic failure"}}
+            terminal = "[DONE]" if protocol == "openai" else {"type": "message_stop"}
+            wire = lambda events: StrictStreamingContractTest.wire(events, anthropic=protocol == "anthropic")
+            assert_failed_stream(wire([partial, error, terminal]), protocol=protocol, expect_error=True)
+            for events in ([terminal, partial, error], [partial, terminal, error],
+                           [partial, error, terminal, error], [partial, error, terminal, terminal]):
+                with self.subTest(protocol=protocol, events=events), self.assertRaises(AssertionError):
+                    assert_failed_stream(wire(events), protocol=protocol, expect_error=True)
+
     def test_error_must_be_valid_and_follow_output_without_later_content(self):
         from api_translation_contract import assert_failed_stream
         for protocol in ("openai", "anthropic"):

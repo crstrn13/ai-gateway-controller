@@ -949,7 +949,8 @@ def qualify_stream_failures(url, *, protocol, provider, auth_file, label):
                 failure = assert_failed_stream(raw, protocol=protocol, expect_error=mode == "error")
                 record(f"{name}-client-observes-failure", True, failure)
                 expected_state = "error" if mode == "error" else "truncated"
-        except (AssertionError, RuntimeError, OSError, ValueError, http.client.HTTPException) as exc:
+        except (AssertionError, RuntimeError, OSError, ValueError, TypeError, AttributeError,
+                http.client.HTTPException) as exc:
             record(f"{name}-client-contract", False, {"error": redact_text(str(exc))}, abort_on_failure=False)
         try:
             state = wait_stream_terminated(diagnostic_id, expected_state, provider=provider)

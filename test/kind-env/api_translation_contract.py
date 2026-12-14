@@ -9,6 +9,19 @@ def _reject_json_constant(value):
     raise ValueError(f"invalid JSON numeric constant: {value}")
 
 
+def _json_values_equal(actual, expected):
+    """Compare JSON values without treating Booleans as numbers."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return type(actual) is type(expected) and actual == expected
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _json_values_equal(value, expected[key]) for key, value in actual.items())
+    if isinstance(actual, list) and isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _json_values_equal(left, right) for left, right in zip(actual, expected))
+    return actual == expected
+
+
 def strict_sse_events(raw):
     """Parse complete UTF-8 SSE frames; reject malformed JSON and partial frames."""
     text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
@@ -102,7 +115,7 @@ def assert_openai_stream(raw, *, model, text, finish_reason, usage=None, tool=No
     if tool is not None:
         assert len(tools) == 1, "expected one tool call"
         assert tools[0]["name"] == tool["name"], "tool name differs"
-        assert json.loads(tools[0]["arguments"]) == tool["arguments"], "tool arguments differ"
+        assert _json_values_equal(json.loads(tools[0]["arguments"]), tool["arguments"]), "tool arguments differ"
     else:
         assert not tools, "unexpected tool calls"
     return events
@@ -168,6 +181,7 @@ def assert_failed_stream(raw, *, protocol, expect_error):
     events = strict_sse_events(raw)
     content, has_error, terminal, finished = [], False, False, False
     for event in events:
+        assert not terminal, "protocol data after terminal event"
         data = event["data"]
         if data == "[DONE]":
             terminal = True
