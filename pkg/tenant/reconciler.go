@@ -593,15 +593,26 @@ func (r *Reconciler) preparePraxisOwnerForApply(
 	log logr.Logger,
 	mtc *unstructured.Unstructured,
 ) (*unstructured.Unstructured, string, string, ctrl.Result, error) {
+	// Resolve the owning AITenant before adding the cleanup finalizer. A
+	// MaasTenantConfig without owning-AITenant annotations has nothing this
+	// controller can clean up, and adding the finalizer would block its
+	// deletion forever (reconcileDelete has no owner to clean up after).
+	// Namespaces enabled by creating a bare MaasTenantConfig are allowed by
+	// maas-controller's tenant-namespace admission, so this is reachable.
+	aitenant, err := r.resolveOwnedAITenant(ctx, mtc)
+	if err != nil {
+		return nil, "", "", ctrl.Result{}, err
+	}
+	if aitenant == nil {
+		log.Info("MaasTenantConfig has no resolvable owning AITenant; not adding the cleanup finalizer; will retry")
+		return nil, "", "", ctrl.Result{RequeueAfter: constants.NotReadyRequeueInterval}, nil
+	}
+
 	if err := r.ensureFinalizer(ctx, mtc); err != nil {
 		return nil, "", "", ctrl.Result{}, fmt.Errorf("ensure finalizer: %w", err)
 	}
 
-	aitenant, ready, err := r.resolveOwningAITenant(ctx, mtc)
-	if err != nil {
-		return nil, "", "", ctrl.Result{}, err
-	}
-	if !ready {
+	if !DeployReady(aitenant) {
 		log.Info("MaasTenantConfig opted into praxis but owning AITenant is not DeployReady yet (missing/Failed/stale Ready stamp); will retry")
 		return nil, "", "", ctrl.Result{RequeueAfter: constants.NotReadyRequeueInterval}, nil
 	}
@@ -619,11 +630,11 @@ func (r *Reconciler) preparePraxisOwnerForApply(
 	// Handshake: claim cleanup-complete → steady. Absent means wait (existing
 	// tenants are assumed to still run legacy IPP until they signal
 	// cleanup-complete). Status itself is the durable claim — no bundleExists gate.
-	ready, err = EnsurePraxisMayDeploy(ctx, r.Client, mtc)
+	mayDeploy, err := EnsurePraxisMayDeploy(ctx, r.Client, mtc)
 	if err != nil {
 		return nil, "", "", ctrl.Result{}, fmt.Errorf("ensure praxis may deploy: %w", err)
 	}
-	if !ready {
+	if !mayDeploy {
 		stage, err := r.prepareStandby(ctx, log, mtc, gatewayNamespace)
 		if err != nil {
 			return nil, "", "", ctrl.Result{}, err
@@ -1618,6 +1629,16 @@ func (r *Reconciler) reconcileDelete(ctx context.Context, log logr.Logger, mtc *
 		// We never opted this tenant in (or already finished cleanup):
 		// nothing for us to do, and no finalizer of ours blocking deletion.
 		return ctrl.Result{}, nil
+	}
+
+	if _, _, ok := OwningAITenantRef(mtc); !ok {
+		// The finalizer was added by an older controller version before the
+		// owning-AITenant guard existed, or the annotations were removed. No
+		// owner means no praxis-extproc resources were applied for this
+		// tenant, so there is nothing to clean up; remove the finalizer
+		// instead of blocking deletion until DeletionTimeout.
+		log.Info("MaasTenantConfig has no owning AITenant; removing the praxis cleanup finalizer without cleanup")
+		return ctrl.Result{}, r.removeFinalizer(ctx, mtc)
 	}
 
 	if r.DeletionTimeout > 0 && time.Since(mtc.GetDeletionTimestamp().Time) >= r.DeletionTimeout {

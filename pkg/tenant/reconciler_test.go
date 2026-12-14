@@ -633,6 +633,39 @@ func TestReconcileAddsFinalizerAndRequeuesWhenGatewayRefMissing(t *testing.T) {
 	}
 }
 
+// TestReconcileDoesNotAddFinalizerWithoutOwningAITenant covers namespaces
+// enabled by creating a bare MaasTenantConfig (no owning-AITenant
+// annotations). Adding the cleanup finalizer there would block deletion
+// forever, because reconcileDelete cannot resolve an owner to clean up after.
+func TestReconcileDoesNotAddFinalizerWithoutOwningAITenant(t *testing.T) {
+	scheme := mtcSchemeForTests()
+	mtc := newMTC("ai-tenant-standalone", "", PayloadProcessingBackendPraxis, "", "")
+	rec := &recorder{}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc).WithInterceptorFuncs(rec.funcs()).Build()
+
+	r := &Reconciler{Client: fakeClient, APIReader: fakeClient, ManifestPath: manifestPath, Image: "img", ResyncInterval: time.Hour}
+	res, err := r.Reconcile(context.Background(), mtcRequest("ai-tenant-standalone"))
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if res.RequeueAfter != constants.NotReadyRequeueInterval {
+		t.Fatalf("RequeueAfter = %v, want the short not-ready interval %v", res.RequeueAfter, constants.NotReadyRequeueInterval)
+	}
+	patched, mtcPatches, deleted := rec.snapshot()
+	if len(patched) != 0 || mtcPatches != 0 || len(deleted) != 0 {
+		t.Fatalf("expected no writes without an owning AITenant, got patched=%v mtcPatches=%d deleted=%v", patched, mtcPatches, deleted)
+	}
+
+	var got unstructured.Unstructured
+	got.SetGroupVersionKind(MaasTenantConfigGVK)
+	if err := fakeClient.Get(context.Background(), client.ObjectKey{Namespace: "ai-tenant-standalone", Name: MaasTenantConfigInstanceName}, &got); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if controllerutil.ContainsFinalizer(&got, PraxisCleanupFinalizer) {
+		t.Fatal("expected no PraxisCleanupFinalizer without an owning AITenant")
+	}
+}
+
 // TestReconcileAppliesWhenPendingWithGatewayRef asserts praxis-extproc does
 // not wait for AITenant Active: Pending + gatewayRef + Gateway object +
 // handshake is enough (parity with legacy IPP deploy gating).
@@ -1826,6 +1859,36 @@ func TestReconcileDeleteWithoutFinalizerIsNoop(t *testing.T) {
 	_, mtcPatches, deleted := rec.snapshot()
 	if mtcPatches != 0 || len(deleted) != 0 {
 		t.Fatalf("expected no writes when our finalizer was never set, got mtcPatches=%d deleted=%v", mtcPatches, deleted)
+	}
+}
+
+// TestReconcileDeleteRemovesFinalizerWithoutOwningAITenant covers a
+// MaasTenantConfig that an older controller version finalized before the
+// owning-AITenant guard existed. With no owner annotations there is nothing
+// to clean up, so deletion must not wait for DeletionTimeout.
+func TestReconcileDeleteRemovesFinalizerWithoutOwningAITenant(t *testing.T) {
+	scheme := mtcSchemeForTests()
+	mtc := withMTCFinalizer(newMTC("ai-tenant-standalone", "", PayloadProcessingBackendPraxis, "", ""))
+	now := metav1.Now()
+	mtc.SetDeletionTimestamp(&now)
+	rec := &recorder{}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc).WithInterceptorFuncs(rec.funcs()).Build()
+
+	r := &Reconciler{Client: fakeClient, APIReader: fakeClient, ManifestPath: manifestPath, Image: "img", ResyncInterval: time.Minute, DeletionTimeout: 10 * time.Minute}
+	res, err := r.Reconcile(context.Background(), mtcRequest("ai-tenant-standalone"))
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if res.RequeueAfter != 0 {
+		t.Fatalf("RequeueAfter = %v, want 0 (remove the finalizer without waiting for DeletionTimeout)", res.RequeueAfter)
+	}
+
+	_, mtcPatches, deleted := rec.snapshot()
+	if len(deleted) != 0 {
+		t.Fatalf("expected no deletes without an owning AITenant, got %v", deleted)
+	}
+	if mtcPatches != 1 {
+		t.Fatalf("mtcPatches = %d, want 1 (removing the cleanup finalizer)", mtcPatches)
 	}
 }
 
